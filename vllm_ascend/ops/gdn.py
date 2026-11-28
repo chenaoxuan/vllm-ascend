@@ -15,6 +15,7 @@
 # limitations under the License.
 #
 
+import os
 from functools import lru_cache, wraps
 from typing import TYPE_CHECKING
 
@@ -58,6 +59,53 @@ if TYPE_CHECKING:
     from vllm_ascend.worker.v2.spec_decode.tree.state_rollback import TreeVerifyPlan
 
 _PACKED_CONV_WEIGHT_NAME = "ascend_conv1d_weight"
+
+_RECOVERSSM_DEBUG_COMMIT = os.getenv("RECOVERSSM_DEBUG_COMMIT", "0") == "1"
+_RECOVERSSM_DEBUG_STEP = 0
+
+
+def _tree_recover_debug_commit(layer, commit_fn, ssm_state, acceptance, current_meta):
+    """Commit wrapper that dumps the acceptance bookkeeping when armed.
+
+    Enabled with RECOVERSSM_DEBUG_COMMIT=1: prints, for the first steps and
+    the first row, the quantities the commit kernel consumes, so the
+    path/count/page conventions can be checked against the sampler.
+    """
+    global _RECOVERSSM_DEBUG_STEP
+    if _RECOVERSSM_DEBUG_COMMIT and _RECOVERSSM_DEBUG_STEP < 30:
+        _RECOVERSSM_DEBUG_STEP += 1
+        try:
+            n = int(acceptance.num_sampled[0].item())
+            path = acceptance.path_node_ids[0].cpu().tolist()
+            endpoint = int(acceptance.last_accepted_node_id[0].item())
+            pages = current_meta.tree_state_pages[0].cpu().tolist()
+            root = int(current_meta.tree_root_state_indices[0].item())
+            accepted = min(max(n, 1), len(pages))
+            final_slot = path[accepted - 2] if accepted > 1 else 0
+            replay = layer._tree_recover_replay_caches[current_meta.tree_state_pages.shape[0]]
+            nonzero = float(replay[0, :, : max(n, 1)].ne(0).float().mean().item())
+            print(
+                f"[recoverssm-commit] step={_RECOVERSSM_DEBUG_STEP} n={n} path={path[:6]} "
+                f"endpoint={endpoint} root_page={root} pages0={pages[:6]} "
+                f"final_slot={final_slot} dst_page={pages[final_slot] if final_slot < len(pages) else -1} "
+                f"expect_dst=pages[{endpoint}]={pages[endpoint] if endpoint < len(pages) else -1} "
+                f"record_nonzero={nonzero:.3f}",
+                flush=True,
+            )
+        except Exception as exc:  # pragma: no cover - debug only
+            print(f"[recoverssm-commit] debug dump failed: {exc}", flush=True)
+    return commit_fn(
+        checkpoint_state=ssm_state,
+        replay_cache=layer._tree_recover_replay_caches[current_meta.tree_state_pages.shape[0]],
+        state_pages=current_meta.tree_state_pages,
+        root_state_indices=current_meta.tree_root_state_indices,
+        path_node_ids=acceptance.path_node_ids,
+        # num_sampled = matched children + the final bonus/replacement token,
+        # and the recurrent records are root + matched children: the bonus
+        # token becomes next step's root, so the counts coincide.
+        accepted_records=acceptance.num_sampled.to(torch.int32),
+        tree_rows=current_meta.tree_row_mask,
+    )
 
 
 @lru_cache(maxsize=1)
@@ -839,6 +887,17 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
 
         # 2.1: Process the multi-query part
         if spec_sequence_masks is not None:
+            tree_recover_enabled = bool(
+                getattr(attn_metadata.spec_decode_metadata, "tree_recoverssm", False)
+            )
+            if tree_recover_enabled:
+                # RecoverSSM runs on the pre-normalization operands: its kernel
+                # applies the l2norm itself with the baseline's BF16 rounding.
+                # When the fused tree QKV prep already produced normalized Q/K
+                # (same FLA rounding), consume them and skip the in-kernel norm.
+                recover_query_spec = query_spec
+                recover_key_spec = key_spec
+                recover_qk_norm_in_kernel = not tree_qkv_prepared
             if not tree_qkv_prepared:
                 query_spec = l2norm_fwd(query_spec)
                 key_spec = l2norm_fwd(key_spec)
@@ -848,7 +907,84 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             actual_seq_lengths = attn_metadata.spec_decode_metadata.actual_seq_lengths
             init_state_indices = attn_metadata.spec_decode_metadata.init_state_indices
             verify_plan = attn_metadata.spec_decode_metadata.verify_plan
-            if verify_plan is not None:
+            if tree_recover_enabled:
+                # Opt-in tree RecoverSSM: verify reads the committed checkpoint
+                # read-only and writes one compact FP32 record per tree node;
+                # the accepted root-to-leaf path is composed at commit time, so
+                # no per-node full state page is materialized during verify.
+                from vllm_ascend.ops.triton.spec_decode.tree.recover_ssm import (
+                    tree_recoverssm_commit,
+                    tree_recoverssm_verify,
+                )
+
+                meta = attn_metadata.spec_decode_metadata
+                state_pages = meta.tree_state_pages
+                parent_slots = meta.tree_parent_slots
+                root_pages = meta.tree_root_state_indices
+                query_start_loc = meta.tree_query_start_loc
+                rows, slots = state_pages.shape
+                hv, dv, dk = value_spec.shape[2], value_spec.shape[3], key_spec.shape[3]
+                # One replay cache per captured row count: each FULL graph
+                # bakes in the tensor it was captured with, so caches must
+                # never be resized in place of a live capture.
+                caches = getattr(self, "_tree_recover_replay_caches", None)
+                if caches is None:
+                    caches = self._tree_recover_replay_caches = {}
+                replay = caches.get(rows)
+                if replay is None:
+                    replay = torch.zeros(
+                        (rows, hv, slots, dv + dk + 1),
+                        dtype=torch.float32,
+                        device=ssm_state.device,
+                    )
+                    caches[rows] = replay
+                # Consume the host-side fused gating exactly like the baseline
+                # recurrent paths: FP32 log-decay g and fused sigmoid beta, so
+                # the record kernel performs no softplus/sigmoid of its own.
+                if g_spec is not None:
+                    g_in, beta_in = g_spec, beta_spec
+                elif attn_metadata.num_prefills == 0 and attn_metadata.num_decodes == 0:
+                    g_in, beta_in = g, beta
+                else:
+                    g_in = g.index_select(1, spec_token_indx)
+                    beta_in = beta.index_select(1, spec_token_indx)
+                core_attn_out_spec = tree_recoverssm_verify(
+                    g_in,
+                    beta_in,
+                    recover_query_spec.squeeze(0),
+                    recover_key_spec.squeeze(0),
+                    value_spec.squeeze(0),
+                    checkpoint_state=ssm_state,
+                    replay_cache=replay,
+                    query_start_loc=query_start_loc,
+                    root_state_indices=root_pages,
+                    parent_slots=parent_slots,
+                    scale=key_spec.shape[-1] ** -0.5,
+                    use_qk_l2norm_in_kernel=recover_qk_norm_in_kernel,
+                ).unsqueeze(0)
+                meta.tree_replay_cache = replay
+                committers = meta.tree_recover_committers
+                if committers is not None:
+                    # FULL graph replay does not execute this Python branch
+                    # again. Register once per attention layer for this
+                    # builder-owned list, so every GDN layer commits its own
+                    # replayed SSM state. The callback reads the *current*
+                    # step's metadata (passed by the model state) and this
+                    # layer's cache for that step's row count, so replays of
+                    # any captured batch size commit from fresh tables.
+                    registered_list = getattr(self, "_tree_recover_committer_list", None)
+                    if registered_list is not committers:
+                        committers.append(
+                            lambda acceptance, current_meta, _layer=self, _state=ssm_state: _tree_recover_debug_commit(
+                                _layer,
+                                tree_recoverssm_commit,
+                                _state,
+                                acceptance,
+                                current_meta,
+                            )
+                        )
+                        self._tree_recover_committer_list = committers
+            elif verify_plan is not None:
                 core_attn_out_spec = _verify_gdn_tree_indexed(
                     query_spec,
                     key_spec,

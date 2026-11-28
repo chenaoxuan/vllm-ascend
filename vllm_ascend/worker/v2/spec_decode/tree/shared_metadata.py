@@ -32,6 +32,9 @@ class SharedGDNTreeMetadata:
     conv_prefix_src: torch.Tensor
     request_id: str | tuple[str, ...] | None = None
     page_batch: "GDNTreePageBatch | None" = field(default=None, repr=False, compare=False)
+    # Which rows carry a live draft tree (``num_nodes > 0``); linear rows keep
+    # the chain convention and must not feed the RecoverSSM commit kernels.
+    row_mask: torch.Tensor | None = field(default=None, repr=False, compare=False)
     _written_graph_inputs: set[int] = field(default_factory=set, init=False, repr=False, compare=False)
 
     @classmethod
@@ -87,6 +90,7 @@ class SharedGDNTreeMetadata:
                 conv_prefix_source_rows,
                 request_id=request_id,
                 page_batch=page_batch,
+                row_mask=num_nodes > 0,
             )
         chain_parents = torch.arange(slots - 1, device=device, dtype=torch.long)
         parent_columns = torch.where(num_nodes[:, None] > 0, parents.to(torch.long), chain_parents[None, :])
@@ -97,6 +101,7 @@ class SharedGDNTreeMetadata:
             page_batch=page_batch,
             conv_width=conv_width,
             request_id=request_id,
+            row_mask=num_nodes > 0,
             init_state_columns=init_state_columns,
             conv_window_rows=compute_tree_conv_rows(
                 parents,

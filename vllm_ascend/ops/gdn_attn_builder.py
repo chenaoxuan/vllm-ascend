@@ -280,6 +280,10 @@ class GDNSpecDecodeMetadata:
     conv_prefix_src: torch.Tensor | None = None
     # Draft-tree only: indexed verification over fixed-width token rows.
     verify_plan: "TreeVerifyPlan | None" = None
+    # Draft-tree only: opt-in RecoverSSM direct state-page verification.
+    tree_recoverssm: bool = False
+    # RecoverSSM: cumulative query offsets consumed by the direct kernel.
+    tree_query_start_loc: torch.Tensor | None = None
 
 
 def _build_actual_seq_lengths(
@@ -515,6 +519,13 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         # Stable tensors for the indexed Tree verifier under FULL replay.
         self.spec_verify_plan_buffers: TreeVerifyPlanBuffers | None = None
         self._spec_verify_plan_views: TreeVerifyPlan | None = None
+        # Opt-in tree RecoverSSM direct state-page verification path; the
+        # baseline MegaTree verify path is untouched when the flag is off.
+        from vllm_ascend.ascend_config import get_tree_spec_config
+
+        self.tree_recoverssm = bool(
+            getattr(get_tree_spec_config(vllm_config), "gdn_ssm_enabled", False)
+        )
         self._resize_spec_buffers_for_tree(device)
         sequence_index_capacity = max(
             self.vllm_config.scheduler_config.max_num_seqs,
@@ -959,7 +970,12 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             num_sequences = attn_metadata.spec_query_start_loc.size(0) - 1
             actual_seq_lengths_buffer = self.spec_actual_seq_lengths
         spec_num_rows = attn_metadata.spec_query_start_loc.size(0) - 1
-        if conv_window_rows is not None and actual_seq_lengths is None:
+        if self.tree_recoverssm and num_sequences == 1:
+            # BS1 tree replay already has the exact [base, length] shape the
+            # recurrent metadata expects. Reuse its graph-stable view instead
+            # of issuing one device copy per GDN layer.
+            actual_seq_lengths = attn_metadata.spec_query_start_loc[:2]
+        elif conv_window_rows is not None and actual_seq_lengths is None:
             actual_seq_lengths = _build_actual_seq_lengths(
                 attn_metadata.spec_query_start_loc,
                 num_sequences,
@@ -1021,6 +1037,12 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             conv_window_rows=conv_window_rows,
             conv_prefix_src=conv_prefix_src,
             verify_plan=verify_plan,
+            tree_recoverssm=bool(self.tree_recoverssm and init_state_indices is not None),
+            tree_query_start_loc=(
+                attn_metadata.spec_query_start_loc
+                if self.tree_recoverssm and init_state_indices is not None
+                else None
+            ),
         )
         return attn_metadata
 

@@ -19,6 +19,11 @@ Layouts
 * root_state_indices: checkpoint page for each request ``[R]``
 * parent_slots: local parent slot table ``[R, S]``; root is ``-1`` and every
   non-root parent is smaller than its child slot
+* visit_order (optional): ``[R, S]`` slot visitation permutation.  Any
+  topological permutation is accepted; the recommended one groups slots by
+  parent value (``argsort`` of ``(parent + 1) * S + slot``), which keeps
+  every parent before its children while placing siblings back to back so
+  the kernel's sibling state cache hits and ancestor walks stay shallow.
 
 The tree builder may retain its existing ``[base, len_0, ...]`` convention;
 convert it to cumulative offsets before calling this module. Tree node ids are
@@ -48,6 +53,7 @@ def _tree_recover_verify_kernel(
     parent_ptr,
     token_index_ptr,
     output_index_ptr,
+    order_ptr,
     out_ptr,
     scale,
     stride_g_token,
@@ -73,6 +79,7 @@ def _tree_recover_verify_kernel(
     stride_parent_row,
     stride_token_index,
     stride_output_index,
+    stride_order_row,
     num_key_heads: tl.constexpr,
     num_value_heads: tl.constexpr,
     K: tl.constexpr,
@@ -82,6 +89,7 @@ def _tree_recover_verify_kernel(
     BV: tl.constexpr,
     USE_QK_L2NORM: tl.constexpr,
     HAS_INDICES: tl.constexpr,
+    HAS_ORDER: tl.constexpr,
 ):
     """Verify one request and emit records indexed by local tree slot."""
     pid_v = tl.program_id(0)
@@ -116,7 +124,14 @@ def _tree_recover_verify_kernel(
     last_walk_state = tl.zeros([BV, BK], tl.float32)
     key_head = head // (num_value_heads // num_key_heads)
 
-    for local_slot in range(0, MAX_S):
+    for visit in range(0, MAX_S):
+        if HAS_ORDER:
+            # Parent-grouped visitation: children come after their parent and
+            # siblings sit back to back, so the sibling state cache hits and
+            # ancestor walks start from shallow parents.
+            local_slot = tl.load(order_ptr + row * stride_order_row + visit).to(tl.int32)
+        else:
+            local_slot = visit
         live = local_slot < (end - start)
         token_cell = start + local_slot
         if HAS_INDICES:
@@ -138,7 +153,12 @@ def _tree_recover_verify_kernel(
                 decay_product = tl.full([BK], 1.0, tl.float32)
                 correction_sum = tl.zeros([BV, BK], tl.float32)
                 cursor = parent
-                for _ in range(0, MAX_S):
+                # ``parent < child`` in slot ids, so the chain from ``parent``
+                # up through the root has at most ``parent + 1`` members.  The
+                # masked iterations a fixed ``MAX_S`` loop would run past the
+                # root contribute exactly zero and cost real issue time, which
+                # dominated wide trees; bound the loop at the chain length.
+                for _ in range(0, parent + 1):
                     has_ancestor = cursor >= 0
                     safe_cursor = tl.maximum(cursor, 0)
                     record = (
@@ -377,6 +397,7 @@ def tree_recoverssm_verify(
     use_qk_l2norm_in_kernel: bool = True,
     token_indices: torch.Tensor | None = None,
     out_indices: torch.Tensor | None = None,
+    visit_order: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Tree verification; checkpoint pages are read-only and records are per slot."""
@@ -398,6 +419,12 @@ def tree_recoverssm_verify(
     has_indices = token_indices is not None or out_indices is not None
     if has_indices and (token_indices is None or out_indices is None):
         raise ValueError("token_indices and out_indices must be provided together")
+    has_order = visit_order is not None
+    if has_order:
+        if visit_order.shape != (rows, max_s) or visit_order.dtype not in (torch.int32, torch.int64):
+            raise ValueError("visit_order must be an integer [R,S] slot permutation")
+        if visit_order.device != parent_slots.device:
+            raise ValueError("visit_order must live on the parent_slots device")
     # The nested ancestor replay keeps one [BV, BK] state tile live.  BV=64
     # exceeds Ascend UB for the widest captured tree, so use a smaller value
     # tile and let the first grid dimension cover the additional tiles.
@@ -410,6 +437,7 @@ def tree_recoverssm_verify(
         root_state_indices, parent_slots,
         token_indices if has_indices else dummy,
         out_indices if has_indices else dummy,
+        visit_order if has_order else dummy,
         out, float(scale),
         g.stride(-2), g.stride(-1), beta.stride(-2), beta.stride(-1),
         q.stride(0), q.stride(1), k.stride(0), k.stride(1),
@@ -420,9 +448,11 @@ def tree_recoverssm_verify(
         out.stride(0), out.stride(1), parent_slots.stride(0),
         token_indices.stride(0) if has_indices else 1,
         out_indices.stride(0) if has_indices else 1,
+        visit_order.stride(0) if has_order else 1,
         num_key_heads=hk, num_value_heads=hv, K=dk, V=dv, MAX_S=max_s,
         BK=triton.next_power_of_2(dk), BV=block_v,
         USE_QK_L2NORM=use_qk_l2norm_in_kernel, HAS_INDICES=has_indices,
+        HAS_ORDER=has_order,
         num_warps=4,
     )
     return out

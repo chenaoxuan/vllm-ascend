@@ -552,6 +552,13 @@ class TreeSpecConfig:
             raise ValueError("MegaTree does not support pipeline or prefill context parallelism")
         if parallel.decode_context_parallel_size != 1 or spec.draft_decode_context_parallel_size not in (None, 1):
             raise ValueError("MegaTree does not support decode context parallelism")
+        if self.gdn_ssm_enabled and vllm_config.scheduler_config.async_scheduling:
+            # The RecoverSSM commit reads the acceptance against this step's
+            # attention metadata after the forward pass; async scheduling may
+            # already have swapped in the next step's tables by then.
+            raise ValueError(
+                "tree_spec_config.gdn_ssm_enabled requires synchronous scheduling"
+            )
 
 
 _TREE_SPEC_CONFIG_ADAPTER = TypeAdapter(TreeSpecConfig)

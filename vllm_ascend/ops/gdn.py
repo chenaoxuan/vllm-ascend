@@ -54,6 +54,7 @@ from vllm_ascend.ops.triton.fla.fused_qkvzba_split_reshape import fused_qkvzba_s
 from vllm_ascend.ops.triton.fla.utils import clear_ssm_states
 from vllm_ascend.ops.triton.mamba.causal_conv1d import causal_conv1d_update_varlen, extract_last_width
 from vllm_ascend.ops.triton.mamba.state_index import gather_ssm_states, scatter_ssm_states_
+from vllm_ascend.ops.triton.spec_decode.tree.visit_order import RECOVERSSM_VISIT_ORDER
 
 if TYPE_CHECKING:
     from vllm_ascend.worker.v2.spec_decode.tree.state_rollback import TreeVerifyPlan
@@ -926,7 +927,10 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 hv, dv, dk = value_spec.shape[2], value_spec.shape[3], key_spec.shape[3]
                 # One replay cache per captured row count: each FULL graph
                 # bakes in the tensor it was captured with, so caches must
-                # never be resized in place of a live capture.
+                # never be resized in place of a live capture.  ``rows``
+                # includes graph padding, so the caches are intentionally
+                # over-sized for live requests — accepted on this opt-in
+                # path to keep the tensors graph-stable.
                 caches = getattr(self, "_tree_recover_replay_caches", None)
                 if caches is None:
                     caches = self._tree_recover_replay_caches = {}
@@ -959,6 +963,11 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     query_start_loc=query_start_loc,
                     root_state_indices=root_pages,
                     parent_slots=parent_slots,
+                    visit_order=(
+                        getattr(meta, "tree_visit_order", None)
+                        if RECOVERSSM_VISIT_ORDER
+                        else None
+                    ),
                     scale=key_spec.shape[-1] ** -0.5,
                     use_qk_l2norm_in_kernel=recover_qk_norm_in_kernel,
                 ).unsqueeze(0)

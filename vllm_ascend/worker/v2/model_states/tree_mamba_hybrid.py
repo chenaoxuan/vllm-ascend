@@ -543,6 +543,7 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
         from vllm_ascend.ops.gdn_attn_builder import AscendGDNAttentionMetadataBuilder
         from vllm_ascend.ops.triton.spec_decode.tree.gdn_tree_pages import GDNTreePageBatch, GDNTreePagePointers
         from vllm_ascend.worker.v2.spec_decode.tree.shared_metadata import SharedGDNTreeMetadata
+        from vllm_ascend.ascend_config import get_tree_spec_config
 
         conv_width = None
         for cache_group in attn_groups:
@@ -568,6 +569,17 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
             if self._gdn_page_pointers is None:
                 self._gdn_page_pointers = GDNTreePagePointers()
             page_batch = GDNTreePageBatch(self._gdn_page_pointers)
+        # Only the RecoverSSM record path consumes the live-tree row mask;
+        # keep the flag-off path free of the extra device op.  Resolved once:
+        # this runs every decode step and the pydantic-backed config read is
+        # pure repeated host work.
+        with_row_mask = getattr(self, "_tree_recoverssm_row_mask", None)
+        if with_row_mask is None:
+            with_row_mask = self._tree_recoverssm_row_mask = bool(
+                getattr(
+                    get_tree_spec_config(self.vllm_config), "gdn_ssm_enabled", False
+                )
+            )
         metadata.shared_gdn_tree = SharedGDNTreeMetadata.create(
             metadata.tree_parents,
             metadata.tree_num_nodes,
@@ -579,4 +591,5 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
             request_id=request_id,
             use_fused_topology=not self.vllm_config.scheduler_config.async_scheduling,
             page_batch=page_batch,
+            with_row_mask=with_row_mask,
         )

@@ -308,6 +308,10 @@ class GDNSpecDecodeMetadata:
     tree_replay_cache: torch.Tensor | None = None
     # Per-layer commit callbacks fired by the model state at commit time.
     tree_recover_committers: list | None = None
+    # RecoverSSM: upper bound on request rows (max_num_seqs).  The GDN
+    # forward sizes its shared replay cache once to this bound instead of
+    # accumulating one FP32 cache per captured row count.
+    tree_recover_row_capacity: int = 0
 
 
 def _build_actual_seq_lengths(
@@ -1309,6 +1313,14 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                 self.tree_recover_committers
                 if tree_state_pages is not None
                 else None
+            ),
+            tree_recover_row_capacity=(
+                # Request-row bound (NOT the buffer's token-row capacity):
+                # tree tables carry one row per scheduled request, and the
+                # scheduler never exceeds max_num_seqs of them.
+                self.vllm_config.scheduler_config.max_num_seqs
+                if tree_state_pages is not None
+                else 0
             ),
         )
         return attn_metadata

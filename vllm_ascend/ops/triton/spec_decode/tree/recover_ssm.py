@@ -333,8 +333,13 @@ def _tree_recover_commit_kernel(
 
     # ``accepted`` includes the root record. path_ptr contains 1-based child
     # node ids, so path[0] is the first non-root slot. Walk all accepted
-    # records backwards, including slot zero for the root token.
-    for reverse_offset in range(0, MAX_S):
+    # records backwards, including slot zero for the root token.  The loop
+    # bound is the runtime ``accepted`` count (a scalar load, the same
+    # lowering the verify kernel's ``parent + 1`` bound uses): masked-out
+    # iterations past ``accepted`` would contribute exactly zero, but at
+    # concurrency the static ``MAX_S`` issue cost they pay is real — the
+    # acceptance length is ~10 of 33 in production.
+    for reverse_offset in range(0, accepted):
         live = reverse_offset < accepted
         record_index = accepted - 1 - reverse_offset
         path_pos = record_index - 1

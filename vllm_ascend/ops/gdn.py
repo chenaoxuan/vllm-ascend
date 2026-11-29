@@ -83,7 +83,7 @@ def _tree_recover_debug_commit(layer, commit_fn, ssm_state, acceptance, current_
             root = int(current_meta.tree_root_state_indices[0].item())
             accepted = min(max(n, 1), len(pages))
             final_slot = path[accepted - 2] if accepted > 1 else 0
-            replay = layer._tree_recover_replay_caches[current_meta.tree_state_pages.shape[0]]
+            replay = layer._tree_recover_replay_cache[: current_meta.tree_state_pages.shape[0]]
             nonzero = float(replay[0, :, : max(n, 1)].ne(0).float().mean().item())
             print(
                 f"[recoverssm-commit] step={_RECOVERSSM_DEBUG_STEP} n={n} path={path[:6]} "
@@ -97,7 +97,7 @@ def _tree_recover_debug_commit(layer, commit_fn, ssm_state, acceptance, current_
             print(f"[recoverssm-commit] debug dump failed: {exc}", flush=True)
     return commit_fn(
         checkpoint_state=ssm_state,
-        replay_cache=layer._tree_recover_replay_caches[current_meta.tree_state_pages.shape[0]],
+        replay_cache=layer._tree_recover_replay_cache[: current_meta.tree_state_pages.shape[0]],
         state_pages=current_meta.tree_state_pages,
         root_state_indices=current_meta.tree_root_state_indices,
         path_node_ids=acceptance.path_node_ids,
@@ -925,23 +925,32 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 query_start_loc = meta.tree_query_start_loc
                 rows, slots = state_pages.shape
                 hv, dv, dk = value_spec.shape[2], value_spec.shape[3], key_spec.shape[3]
-                # One replay cache per captured row count: each FULL graph
-                # bakes in the tensor it was captured with, so caches must
-                # never be resized in place of a live capture.  ``rows``
-                # includes graph padding, so the caches are intentionally
-                # over-sized for live requests — accepted on this opt-in
-                # path to keep the tensors graph-stable.
-                caches = getattr(self, "_tree_recover_replay_caches", None)
-                if caches is None:
-                    caches = self._tree_recover_replay_caches = {}
-                replay = caches.get(rows)
-                if replay is None:
-                    replay = torch.zeros(
-                        (rows, hv, slots, dv + dk + 1),
+                # One replay cache shared by every captured row count, sized
+                # up front to the builder's buffer capacity.  Each FULL graph
+                # bakes in the tensor address it was captured with, so a
+                # per-row-count dict would accumulate one FP32 cache per
+                # captured batch size (0.5 MiB x rows x GDN layers — tens of
+                # GiB once max_num_seqs spans all capture sizes).  All graphs
+                # instead bake views of one storage: a view's base pointer
+                # and strides are identical to the parent's, and a graph
+                # captured at ``rows`` only touches rows < ``rows`` (grid
+                # dim 2 is the row index), so narrower replays never collide
+                # with a wider capture's rows.  ``rows`` includes graph
+                # padding, so the tail is intentionally over-sized for live
+                # requests — accepted on this opt-in path to keep the
+                # tensors graph-stable.
+                capacity = max(
+                    rows, int(getattr(meta, "tree_recover_row_capacity", 0) or 0)
+                )
+                cache = getattr(self, "_tree_recover_replay_cache", None)
+                if cache is None or capacity > self._tree_recover_replay_capacity:
+                    cache = self._tree_recover_replay_cache = torch.zeros(
+                        (capacity, hv, slots, dv + dk + 1),
                         dtype=torch.float32,
                         device=ssm_state.device,
                     )
-                    caches[rows] = replay
+                    self._tree_recover_replay_capacity = capacity
+                replay = cache[:rows]
                 # Consume the host-side fused gating exactly like the baseline
                 # recurrent paths: FP32 log-decay g and fused sigmoid beta, so
                 # the record kernel performs no softplus/sigmoid of its own.

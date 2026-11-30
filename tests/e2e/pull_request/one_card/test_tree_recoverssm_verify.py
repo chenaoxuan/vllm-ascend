@@ -201,6 +201,32 @@ def test_recoverssm_records_match_reference_and_checkpoint_stays_read_only():
     # bit-for-bit read-only and no state page is materialized yet.
     torch.testing.assert_close(out.cpu().double(), ref_out, rtol=1e-2, atol=1e-2)
     torch.testing.assert_close(replay_cache.cpu().double(), ref_records, rtol=1e-3, atol=1e-3)
+
+    # The forward chain walk (per-program scratch, root->parent record
+    # order) composes the same states with one live tile; outputs and
+    # records stay within the reference tolerance of the backward form.
+    chain_scratch = torch.zeros((rows, hv, 1, slots), dtype=torch.int32, device=device)
+    forward_cache = torch.zeros_like(replay_cache)
+    forward_out = tree_recoverssm_verify(
+        g,
+        beta,
+        q,
+        k,
+        v,
+        checkpoint_state=pool,
+        replay_cache=forward_cache,
+        query_start_loc=query_start_loc,
+        root_state_indices=roots,
+        parent_slots=parent_slots,
+        scale=scale,
+        use_qk_l2norm_in_kernel=False,
+        chain_scratch=chain_scratch,
+    )
+    torch.npu.synchronize()
+    torch.testing.assert_close(forward_out.cpu().double(), ref_out, rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(forward_cache.cpu().double(), ref_records, rtol=1e-3, atol=1e-3)
+    torch.testing.assert_close(forward_out.cpu().double(), out.cpu().double(), rtol=1e-3, atol=1e-3)
+
     for page in (20, 21):
         assert torch.equal(pool[page].cpu(), checkpoint[page]), f"checkpoint page {page} was modified"
     for page in range(num_pages):

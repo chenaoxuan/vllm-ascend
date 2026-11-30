@@ -35,8 +35,25 @@ bonus token is not an additional recurrent record. Pass that count as
 
 from __future__ import annotations
 
+import os
+
 import torch
 from vllm.triton_utils import tl, triton
+
+
+def verify_block_v(dv: int) -> int:
+    """Value-tile width of the verify kernel (single source of the BV rule).
+
+    The forward chain walk keeps a single live ``[BV, BK]`` tile (the
+    backward form needs two — accumulator + root — which is what historically
+    pinned BV at 32 and doubled the per-head program count), so the default
+    tracks the baseline kernel's 64-wide tiles (measured −12/−19/−30% on
+    chain/mixed/wide topologies; 128 still exceeds UB).  ``RECOVERSSM_BV``
+    overrides for experiments.  The chain-scratch allocation must be sized
+    with the same rule, so callers import this helper instead of restating
+    the formula.
+    """
+    return min(triton.next_power_of_2(dv), max(1, int(os.getenv("RECOVERSSM_BV", "64"))))
 
 
 @triton.jit
@@ -54,6 +71,7 @@ def _tree_recover_verify_kernel(
     token_index_ptr,
     output_index_ptr,
     order_ptr,
+    chain_scratch_ptr,
     out_ptr,
     scale,
     stride_g_token,
@@ -80,6 +98,9 @@ def _tree_recover_verify_kernel(
     stride_token_index,
     stride_output_index,
     stride_order_row,
+    stride_chain_row,
+    stride_chain_head,
+    stride_chain_split,
     num_key_heads: tl.constexpr,
     num_value_heads: tl.constexpr,
     K: tl.constexpr,
@@ -90,6 +111,7 @@ def _tree_recover_verify_kernel(
     USE_QK_L2NORM: tl.constexpr,
     HAS_INDICES: tl.constexpr,
     HAS_ORDER: tl.constexpr,
+    HAS_CHAIN: tl.constexpr,
 ):
     """Verify one request and emit records indexed by local tree slot."""
     pid_v = tl.program_id(0)
@@ -150,55 +172,117 @@ def _tree_recover_verify_kernel(
         # so the last walk's composed parent state is reused directly.
         if live & (parent != prev_slot):
             if parent != last_walk_parent:
-                decay_product = tl.full([BK], 1.0, tl.float32)
-                correction_sum = tl.zeros([BV, BK], tl.float32)
-                cursor = parent
-                # ``parent < child`` in slot ids, so the chain from ``parent``
-                # up through the root has at most ``parent + 1`` members.  The
-                # masked iterations a fixed ``MAX_S`` loop would run past the
-                # root contribute exactly zero and cost real issue time, which
-                # dominated wide trees; bound the loop at the chain length.
-                for _ in range(0, parent + 1):
-                    has_ancestor = cursor >= 0
-                    safe_cursor = tl.maximum(cursor, 0)
-                    record = (
-                        replay_ptr
-                        + row * stride_replay_page
-                        + head * stride_replay_head
-                        + safe_cursor.to(tl.int64) * stride_replay_slot
+                if HAS_CHAIN:
+                    # Forward walk (root -> parent): collect the ancestor
+                    # chain bottom-up into this program's private scratch
+                    # slice (scalar-indexed stores, the same lowering the
+                    # visit-order chase uses), then apply every record in
+                    # root->parent order.  This keeps one live [BV, BK] tile
+                    # where the backward form needs two (accumulator + root)
+                    # -- the UB headroom that lets BV track the baseline
+                    # kernel's 64-wide tiles and halve the per-head program
+                    # count.  The slice is private to (row, head, value
+                    # tile): programs sit at different visit positions and
+                    # walk different chains, so sharing cells (even with
+                    # same-value intent) would race.
+                    chain_base = (
+                        chain_scratch_ptr
+                        + row.to(tl.int64) * stride_chain_row
+                        + head.to(tl.int64) * stride_chain_head
+                        + pid_v.to(tl.int64) * stride_chain_split
                     )
-                    correction = tl.load(
-                        record + offs_v * stride_replay_dim,
-                        mask=mask_v & has_ancestor,
-                        other=0.0,
-                    ).to(tl.float32)
-                    ancestor_key = tl.load(
-                        record + (V + offs_k) * stride_replay_dim,
-                        mask=mask_k & has_ancestor,
-                        other=0.0,
-                    ).to(tl.float32)
-                    ancestor_decay = tl.load(
-                        record + (V + K) * stride_replay_dim,
-                        mask=has_ancestor,
-                        other=1.0,
-                    ).to(tl.float32)
-                    correction_sum += correction[:, None] * (
-                        ancestor_key * decay_product
-                    )[None, :]
-                    decay_product *= tl.where(has_ancestor, ancestor_decay, 1.0)
-                    next_cursor = tl.load(
-                        parent_ptr + row * stride_parent_row + safe_cursor,
-                        mask=has_ancestor,
-                        other=-1,
-                    )
-                    cursor = tl.where(has_ancestor, next_cursor, -1)
-                state = root_state * decay_product[None, :] + correction_sum
-                # The baseline sibling path reloads the parent's checkpoint
-                # page, which stores BF16; compose to the same boundary
-                # precision so node logits match the state-page trajectory.
-                state = state.to(checkpoint_ptr.dtype.element_ty).to(tl.float32)
-                last_walk_parent = parent
-                last_walk_state = state
+                    depth = 0
+                    cursor = parent
+                    for _ in range(0, parent + 1):
+                        has_ancestor = cursor >= 0
+                        safe_cursor = tl.maximum(cursor, 0)
+                        tl.store(chain_base + depth, safe_cursor)
+                        depth += has_ancestor.to(tl.int32)
+                        next_cursor = tl.load(
+                            parent_ptr + row * stride_parent_row + safe_cursor,
+                            mask=has_ancestor,
+                            other=-1,
+                        )
+                        cursor = tl.where(has_ancestor, next_cursor, -1)
+                    state = root_state
+                    for j in range(0, depth):
+                        ancestor = tl.load(chain_base + (depth - 1 - j)).to(tl.int64)
+                        record = (
+                            replay_ptr
+                            + row * stride_replay_page
+                            + head * stride_replay_head
+                            + ancestor * stride_replay_slot
+                        )
+                        ancestor_correction = tl.load(
+                            record + offs_v * stride_replay_dim,
+                            mask=mask_v,
+                            other=0.0,
+                        ).to(tl.float32)
+                        ancestor_key = tl.load(
+                            record + (V + offs_k) * stride_replay_dim,
+                            mask=mask_k,
+                            other=0.0,
+                        ).to(tl.float32)
+                        ancestor_decay = tl.load(
+                            record + (V + K) * stride_replay_dim,
+                        ).to(tl.float32)
+                        state = state * ancestor_decay + ancestor_correction[:, None] * ancestor_key[None, :]
+                    # The baseline sibling path reloads the parent's checkpoint
+                    # page, which stores BF16; compose to the same boundary
+                    # precision so node logits match the state-page trajectory.
+                    state = state.to(checkpoint_ptr.dtype.element_ty).to(tl.float32)
+                    last_walk_parent = parent
+                    last_walk_state = state
+                else:
+                    decay_product = tl.full([BK], 1.0, tl.float32)
+                    correction_sum = tl.zeros([BV, BK], tl.float32)
+                    cursor = parent
+                    # ``parent < child`` in slot ids, so the chain from ``parent``
+                    # up through the root has at most ``parent + 1`` members.  The
+                    # masked iterations a fixed ``MAX_S`` loop would run past the
+                    # root contribute exactly zero and cost real issue time, which
+                    # dominated wide trees; bound the loop at the chain length.
+                    for _ in range(0, parent + 1):
+                        has_ancestor = cursor >= 0
+                        safe_cursor = tl.maximum(cursor, 0)
+                        record = (
+                            replay_ptr
+                            + row * stride_replay_page
+                            + head * stride_replay_head
+                            + safe_cursor.to(tl.int64) * stride_replay_slot
+                        )
+                        correction = tl.load(
+                            record + offs_v * stride_replay_dim,
+                            mask=mask_v & has_ancestor,
+                            other=0.0,
+                        ).to(tl.float32)
+                        ancestor_key = tl.load(
+                            record + (V + offs_k) * stride_replay_dim,
+                            mask=mask_k & has_ancestor,
+                            other=0.0,
+                        ).to(tl.float32)
+                        ancestor_decay = tl.load(
+                            record + (V + K) * stride_replay_dim,
+                            mask=has_ancestor,
+                            other=1.0,
+                        ).to(tl.float32)
+                        correction_sum += correction[:, None] * (
+                            ancestor_key * decay_product
+                        )[None, :]
+                        decay_product *= tl.where(has_ancestor, ancestor_decay, 1.0)
+                        next_cursor = tl.load(
+                            parent_ptr + row * stride_parent_row + safe_cursor,
+                            mask=has_ancestor,
+                            other=-1,
+                        )
+                        cursor = tl.where(has_ancestor, next_cursor, -1)
+                    state = root_state * decay_product[None, :] + correction_sum
+                    # The baseline sibling path reloads the parent's checkpoint
+                    # page, which stores BF16; compose to the same boundary
+                    # precision so node logits match the state-page trajectory.
+                    state = state.to(checkpoint_ptr.dtype.element_ty).to(tl.float32)
+                    last_walk_parent = parent
+                    last_walk_state = state
             else:
                 state = last_walk_state
 
@@ -403,6 +487,7 @@ def tree_recoverssm_verify(
     token_indices: torch.Tensor | None = None,
     out_indices: torch.Tensor | None = None,
     visit_order: torch.Tensor | None = None,
+    chain_scratch: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Tree verification; checkpoint pages are read-only and records are per slot."""
@@ -430,11 +515,24 @@ def tree_recoverssm_verify(
             raise ValueError("visit_order must be an integer [R,S] slot permutation")
         if visit_order.device != parent_slots.device:
             raise ValueError("visit_order must live on the parent_slots device")
-    # The nested ancestor replay keeps one [BV, BK] state tile live.  BV=64
-    # exceeds Ascend UB for the widest captured tree, so use a smaller value
-    # tile and let the first grid dimension cover the additional tiles.
-    block_v = min(triton.next_power_of_2(dv), 32)
-    grid = (triton.cdiv(dv, block_v), hv, rows)
+    # Value-tile width: the forward chain walk keeps one live [BV, BK] tile
+    # (the backward form needs two — accumulator + root — which is what
+    # historically pinned BV at 32), so the ceiling now tracks the baseline
+    # kernel's 64-wide tiles.  Wider tiles collapse the first grid dimension
+    # and remove the per-tile replication of every K-side load.
+    block_v = verify_block_v(dv)
+    v_tiles = triton.cdiv(dv, block_v)
+    has_chain = chain_scratch is not None
+    if has_chain:
+        if (
+            chain_scratch.ndim != 4
+            or tuple(chain_scratch.shape) != (rows, hv, v_tiles, max_s)
+            or chain_scratch.dtype not in (torch.int32, torch.int64)
+        ):
+            raise ValueError("chain_scratch must be an int32 [R, HV, V_TILES, S] per-program scratch")
+        if chain_scratch.device != parent_slots.device:
+            raise ValueError("chain_scratch must live on the parent_slots device")
+    grid = (v_tiles, hv, rows)
     dummy = query_start_loc
     _tree_recover_verify_kernel[grid](
         g.reshape(tokens, hv), beta.reshape(tokens, hv),
@@ -443,6 +541,7 @@ def tree_recoverssm_verify(
         token_indices if has_indices else dummy,
         out_indices if has_indices else dummy,
         visit_order if has_order else dummy,
+        chain_scratch if has_chain else dummy,
         out, float(scale),
         g.stride(-2), g.stride(-1), beta.stride(-2), beta.stride(-1),
         q.stride(0), q.stride(1), k.stride(0), k.stride(1),
@@ -454,11 +553,15 @@ def tree_recoverssm_verify(
         token_indices.stride(0) if has_indices else 1,
         out_indices.stride(0) if has_indices else 1,
         visit_order.stride(0) if has_order else 1,
+        chain_scratch.stride(0) if has_chain else 1,
+        chain_scratch.stride(1) if has_chain else 1,
+        chain_scratch.stride(2) if has_chain else 1,
         num_key_heads=hk, num_value_heads=hv, K=dk, V=dv, MAX_S=max_s,
         BK=triton.next_power_of_2(dk), BV=block_v,
         USE_QK_L2NORM=use_qk_l2norm_in_kernel, HAS_INDICES=has_indices,
         HAS_ORDER=has_order,
-        num_warps=4,
+        HAS_CHAIN=has_chain,
+        num_warps=max(1, int(os.getenv("RECOVERSSM_WARPS", "4"))),
     )
     return out
 

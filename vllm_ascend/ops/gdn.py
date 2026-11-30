@@ -54,6 +54,7 @@ from vllm_ascend.ops.triton.fla.fused_qkvzba_split_reshape import fused_qkvzba_s
 from vllm_ascend.ops.triton.fla.utils import clear_ssm_states
 from vllm_ascend.ops.triton.mamba.causal_conv1d import causal_conv1d_update_varlen, extract_last_width
 from vllm_ascend.ops.triton.mamba.state_index import gather_ssm_states, scatter_ssm_states_
+from vllm_ascend.ops.triton.spec_decode.tree.recover_ssm import verify_block_v
 from vllm_ascend.ops.triton.spec_decode.tree.visit_order import RECOVERSSM_VISIT_ORDER
 
 if TYPE_CHECKING:
@@ -951,6 +952,25 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     )
                     self._tree_recover_replay_capacity = capacity
                 replay = cache[:rows]
+                # Per-program scratch for the forward ancestor-chain walk
+                # (one int32 slot id per live ancestor, reused every walk).
+                # The (head, value-tile) dims keep slices private: programs
+                # sit at different visit positions and walk different chains.
+                # Sized with the same capacity discipline as the replay
+                # cache, and with the kernel's own BV rule for the tile dim.
+                chain = getattr(self, "_tree_recover_chain_scratch", None)
+                if chain is None or capacity > self._tree_recover_chain_capacity:
+                    chain = self._tree_recover_chain_scratch = torch.zeros(
+                        (
+                            capacity,
+                            hv,
+                            (dv + verify_block_v(dv) - 1) // verify_block_v(dv),
+                            slots,
+                        ),
+                        dtype=torch.int32,
+                        device=ssm_state.device,
+                    )
+                    self._tree_recover_chain_capacity = capacity
                 # Consume the host-side fused gating exactly like the baseline
                 # recurrent paths: FP32 log-decay g and fused sigmoid beta, so
                 # the record kernel performs no softplus/sigmoid of its own.
@@ -977,6 +997,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                         if RECOVERSSM_VISIT_ORDER
                         else None
                     ),
+                    chain_scratch=chain[:rows],
                     scale=key_spec.shape[-1] ** -0.5,
                     use_qk_l2norm_in_kernel=recover_qk_norm_in_kernel,
                 ).unsqueeze(0)

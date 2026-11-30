@@ -853,6 +853,9 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         widened ``1 + budget`` capacity allocated by ``attn_utils``.  Using
         the chain width here silently aliases tree nodes and corrupts the
         recurrent state after the first branch.
+
+        The RecoverSSM record path allocates a small state-block ring instead
+        of one block per tree node; see ``_map_state_page_columns``.
         """
         if self.spec_tree_slots is None:
             return torch.index_select(
@@ -860,10 +863,41 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                 0,
                 spec_sequence_indices,
             )
-        return torch.index_select(
+        selected = torch.index_select(
             block_table_tensor[:, : self.spec_tree_slots],
             0,
             spec_sequence_indices,
+        )
+        return self._map_state_page_columns(selected)
+
+    def _map_state_page_columns(self, table: torch.Tensor) -> torch.Tensor:
+        """Map mamba block-table columns onto the RecoverSSM state ring.
+
+        The record path allocates a small ring of state blocks per request
+        (``RECOVERSSM_STATE_RING_BLOCKS`` in ``state_rollback``) while the
+        kernels keep the wide ``[rows, slots]`` page-table shape.  Expand the
+        row-selected mamba block table back to that shape by repeating the
+        ring cyclically: kernel column ``j`` addresses block ``j % ring``.
+        The mechanism's page invariants survive the mapping — verify reads
+        only the previous commit's destination column (``cursor - 1``) and
+        commit writes only this step's destination column, and those are the
+        same column one step apart, so a committed state is always reunited
+        with its next-step reader.  Column 0 stays block 0, which the tree
+        conv kernel reads as the row's whole conv page; the SSM and conv
+        caches are separate tensors, so the SSM rotation never disturbs it.
+        The baseline path keeps one block per node and returns ``table``
+        unchanged.
+        """
+        if not self.tree_recoverssm or self.spec_tree_slots is None:
+            return table
+        from vllm_ascend.worker.v2.spec_decode.tree.state_rollback import (
+            RECOVERSSM_STATE_RING_BLOCKS,
+        )
+
+        ring = min(RECOVERSSM_STATE_RING_BLOCKS, table.shape[1])
+        repeats = -(-self.spec_tree_slots // ring)
+        return (
+            table[:, :ring].repeat(1, repeats)[:, : self.spec_tree_slots].contiguous()
         )
 
     def _build_tree_conv_rows(
@@ -2431,6 +2465,11 @@ class AscendGDNHostMetadataBuilder(AscendGDNAttentionMetadataBuilder):
             self.kv_cache_spec,
             self.vllm_config.cache_config.mamba_cache_mode,
         )
+        # The ring shrink leaves this path's block table ``ring`` blocks wide,
+        # while every consumer below slices ``slots`` columns.  Expand it the
+        # same way the generic build path does through
+        # ``_select_spec_state_indices``.
+        table = self._map_state_page_columns(table)
         pool = id(self.num_accepted_tokens)
         if not self._using_full_tree_inputs or pool not in tree._written_graph_inputs:
             metadata.num_accepted_tokens.copy_(accepted)

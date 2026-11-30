@@ -218,7 +218,9 @@ def _align_tree_mamba_page_size(page_size: int, spec: MambaSpec, vllm_config: Vl
 
 def _widen_mamba_spec_for_tree(spec: MambaSpec, vllm_config: VllmConfig) -> MambaSpec:
     """Allocate one recurrent state page and conv column per tree node."""
+    from vllm_ascend.ascend_config import get_tree_spec_config
     from vllm_ascend.worker.v2.spec_decode.tree.state_rollback import (
+        RECOVERSSM_STATE_RING_BLOCKS,
         tree_conv_width,
         tree_state_slot_count,
         validate_tree_state_slots,
@@ -229,8 +231,18 @@ def _widen_mamba_spec_for_tree(spec: MambaSpec, vllm_config: VllmConfig) -> Mamb
         return spec
     validate_tree_state_slots(slots, spec.mamba_type)
     num_spec = vllm_config.speculative_config.num_speculative_tokens
-    if slots > spec.num_speculative_blocks + 1:
-        spec = replace(spec, num_speculative_blocks=slots - 1)
+    if getattr(get_tree_spec_config(vllm_config), "gdn_ssm_enabled", False):
+        # Record-based RecoverSSM never reads per-node state pages back, so
+        # its pool keeps a small ring of blocks instead of one per tree node
+        # (see RECOVERSSM_STATE_RING_BLOCKS). The chain default is shrunk
+        # too: nothing on this path consumes chain-width state pages, and
+        # the kernels' [R, slots] page table keeps its shape via the
+        # builder's column-to-ring mapping.
+        state_blocks = RECOVERSSM_STATE_RING_BLOCKS - 1
+    else:
+        state_blocks = slots - 1
+    if state_blocks != spec.num_speculative_blocks:
+        spec = replace(spec, num_speculative_blocks=state_blocks)
     conv_shape = tuple(spec.shapes[0])
     width = tree_conv_width(spec.mamba_type, conv_shape, num_spec)
     extra_columns = slots - num_spec

@@ -521,10 +521,17 @@ class ExpertOffloadConfig:
 
 @config(config=ConfigDict(frozen=True))
 class TreeSpecConfig:
-    """Configure MegaTree's fixed-width DFlash2 candidate lattice."""
+    """Configure MegaTree's fixed-width DFlash2 candidate lattice.
+
+    ``tau`` enables confidence pruning: a draft node is admitted only when its
+    cumulative probability (the product of the draft probabilities along its
+    path) is at least ``tau``, and the verifier only ever looks at the admitted
+    nodes. ``0`` (default) keeps the upstream behavior unchanged.
+    """
 
     budget: int = Field(ge=1, le=128, strict=True)
     candidate_size: Literal[64] = 64
+    tau: float = Field(default=0.0, ge=0.0, le=1.0)
 
     def validate_runtime(self, vllm_config: VllmConfig) -> None:
         spec = vllm_config.speculative_config

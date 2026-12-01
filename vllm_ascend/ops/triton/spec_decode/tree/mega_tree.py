@@ -88,6 +88,7 @@ def _build_tree_best_first_kernel(
     out_visibility_ptr,
     out_first,
     out_sibling,
+    out_scores,
     budget,
     token_stride,
     DRAFT_DEPTH: tl.constexpr,
@@ -95,6 +96,7 @@ def _build_tree_best_first_kernel(
     NUM_SORTED_CHILDREN: tl.constexpr,
     LANES: tl.constexpr,
     ID_BLOCK: tl.constexpr,
+    HAS_SCORES: tl.constexpr,
 ):
     req = tl.program_id(0)
     ids += req * DRAFT_DEPTH * NUM_CANDIDATES_PER_DEPTH
@@ -108,6 +110,9 @@ def _build_tree_best_first_kernel(
     first = tl.full((LANES,), -1, tl.int32)
     descriptor = tl.full((LANES,), 0, tl.int32)
     masks = tl.full((LANES // 32, LANES), 0, tl.uint32)
+    # Cumulative score of each selected node, published in selection order
+    # when the caller prunes by confidence. Compiled out otherwise.
+    scores_vec = tl.full((LANES,), 0.0, tl.float32)
     # Child row probabilities are sorted. Adding the same prefix preserves
     # this order. Rounded ties are resolved in favor of the earlier child.
     for node in tl.range(1, budget + 1):
@@ -132,6 +137,8 @@ def _build_tree_best_first_kernel(
         pending = tl.where(lane == node, child_score, tl.where(own, next_score, pending))
         cursors = tl.where(lane == node, row, tl.where(own, cursor + 1, cursors))
         prefixes = tl.where(lane == node, best, prefixes)
+        if HAS_SCORES:
+            scores_vec = tl.where(lane == node - 1, best, scores_vec)
         previous = tl.sum(tl.where(own, first, 0), 0)
         first = tl.where(own, node, first)
         # Parent IDs use the lane capacity as their radix. The final node
@@ -151,6 +158,8 @@ def _build_tree_best_first_kernel(
     tl.store(out_depths + req * budget + lane, token_index // NUM_CANDIDATES_PER_DEPTH + 1, valid)
     tl.store(out_parents + req * budget + lane, descriptor // ID_BLOCK % LANES, valid)
     tl.store(out_num_nodes_ptr + req, budget)
+    if HAS_SCORES:
+        tl.store(out_scores + req * budget + lane, scores_vec, valid)
     out_first += req * (budget + 1)
     out_sibling += req * (budget + 1)
     tl.store(out_first + lane, first, valid)
@@ -173,8 +182,15 @@ def _build_tree_best_first_kernel(
 def build_tree_from_sorted_child_scores(
     candidate_token_ids, sorted_child_log_probs, sorted_child_candidate_slots, layout
 ):
+    """Fill ``layout`` from sorted child log-probabilities.
+
+    ``layout.node_scores`` (optional ``[R, budget]`` float32) receives each
+    selected node's cumulative log-probability. When it is absent the score
+    store is compiled out and the kernel matches the upstream behavior.
+    """
     requests, depth, candidates = candidate_token_ids.shape
     budget = layout.tokens.shape[1]
+    node_scores = layout.node_scores
     _build_tree_best_first_kernel[(requests,)](
         candidate_token_ids,
         sorted_child_log_probs,
@@ -186,6 +202,7 @@ def build_tree_from_sorted_child_scores(
         layout.visibility.view(torch.int8),
         layout.first_child,
         layout.next_sibling,
+        node_scores,
         budget,
         layout.tokens.stride(0),
         depth,
@@ -193,6 +210,7 @@ def build_tree_from_sorted_child_scores(
         sorted_child_log_probs.shape[-1],
         max(32, triton.next_power_of_2(budget)),
         triton.next_power_of_2(depth * candidates),
+        HAS_SCORES=node_scores is not None,
         enable_auto_bind_sub_block=False,
     )
     return layout

@@ -427,9 +427,28 @@ speculative configuration and add the following to `additional_config`.
 ```
 
 Omit `tree_spec_config` to keep the standard decoding path. When supplied, it
-must be an object with an integer `budget` from 1 through 128. Its only optional
-field is `candidate_size`, which defaults to 64 and must be 64. A null value,
-an empty object, or an `enabled` field raises a configuration error.
+must be an object with an integer `budget` from 1 through 128. Its optional
+fields are `candidate_size`, which defaults to 64 and must be 64, and `tau`,
+a float in `[0, 1]` that defaults to 0. A null value, an empty object, or an
+`enabled` field raises a configuration error.
+
+`tau` turns on confidence pruning. Every draft node carries the cumulative
+probability of its path (the product of the draft probabilities from the root).
+A node is admitted only when that probability is at least `tau`; the tree is
+selected best-first, so the admitted nodes are the top-scoring prefix of the
+layout and the verifier only ever looks at them. Requests the draft is unsure
+about therefore verify a short subtree instead of spending the budget on
+low-probability branches. The verification width itself stays `budget + 1` rows
+per request, and `tau: 0` keeps the upstream behavior bit for bit.
+
+```json
+{
+  "tree_spec_config": {
+    "budget": 48,
+    "tau": 0.2
+  }
+}
+```
 
 The budget counts non-root nodes per request. With budget 32, the target
 verifies up to 33 rows per request and the draft runs 16 query rows.

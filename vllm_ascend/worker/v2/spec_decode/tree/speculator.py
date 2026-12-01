@@ -12,6 +12,7 @@ from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.worker.v2.spec_decode.dflash.speculator import (
     AscendDFlashSpeculator,
 )
+from vllm_ascend.worker.v2.spec_decode.tree.confidence_prune import apply_confidence_prune
 from vllm_ascend.worker.v2.spec_decode.tree.layout import TreeLayout
 from vllm_ascend.worker.v2.spec_decode.tree.mega_tree_builder import DFlash2MegaTreeBuilder
 from vllm_ascend.worker.v2.spec_decode.tree.metrics import TreeGraphStats
@@ -34,6 +35,9 @@ class AscendDFlash2TreeSpeculator(AscendDFlashSpeculator):
         assert tree_cfg is not None
         self.budget = tree_cfg.budget
         self.candidate_size = tree_cfg.candidate_size
+        # tau=0 keeps the upstream layout and tree graph byte for byte: no
+        # score buffer, no pruning pass, no extra kernel argument.
+        self.tau = tree_cfg.tau
         self.tree_shape = TreeShape(self.num_speculative_steps, self.budget)
         self.tree_graph_stats = TreeGraphStats()
         self.tree_builder: DFlash2MegaTreeBuilder
@@ -89,12 +93,23 @@ class AscendDFlash2TreeSpeculator(AscendDFlashSpeculator):
             dtype=torch.int32,
             device=device,
         )
+        if self.tau > 0:
+            # Written by the tree kernel, consumed by the pruning pass inside
+            # the same ACLGraph. Both stay device-resident.
+            self.tree_node_scores = torch.zeros(
+                (self.max_num_reqs, self.budget),
+                dtype=torch.float32,
+                device=device,
+            )
+        else:
+            self.tree_node_scores = None
         self.tree = self._view_tree_layout(self.max_num_reqs)
         logger.info(
-            "MegaTree enabled: depth=%d candidates=%d budget=%d",
+            "MegaTree enabled: depth=%d candidates=%d budget=%d tau=%g",
             self.num_speculative_steps,
             self.candidate_size,
             self.budget,
+            self.tau,
         )
         self._tree_graphs: dict[int, Any] = {}
 
@@ -288,6 +303,8 @@ class AscendDFlash2TreeSpeculator(AscendDFlashSpeculator):
             root_token_ids,
             self._view_tree_layout(num_reqs),
         )
+        if self.tau > 0:
+            apply_confidence_prune(self.tree, tau=self.tau)
 
     def _capture_tree_graphs(self) -> None:
         manager = self.query_cudagraph_manager
@@ -378,4 +395,5 @@ class AscendDFlash2TreeSpeculator(AscendDFlashSpeculator):
             visibility=self.tree_visibility[:num_reqs, :budget, :budget],
             first_child=self.tree_first_child[:num_reqs, : budget + 1],
             next_sibling=self.tree_next_sibling[:num_reqs, : budget + 1],
+            node_scores=None if self.tau == 0 else self.tree_node_scores[:num_reqs, :budget],
         )

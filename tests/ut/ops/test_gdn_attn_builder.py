@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -2082,3 +2082,254 @@ def test_checkpoint_rows_match_non_spec_prefill_inputs(speculative):
     assert metadata.num_prefills == len(expected_rows)
     assert metadata.prefill_state_indices.numel() == len(expected_rows)
     assert metadata.prefill_query_start_loc.tolist() == expected_starts
+
+
+# ---------------------------------------------------------------------------
+# Tau gear graphs verify admitted-width rows. The shared GDN tree keeps the
+# full capacity tables while the plan limits every row to the graph width.
+# ---------------------------------------------------------------------------
+
+_GEAR_SLOTS = 65
+
+
+def _make_shared_tree(query_width, *, num_nodes=16, accepted=3, rows=1):
+    from vllm_ascend.worker.v2.spec_decode.tree.shared_metadata import SharedGDNTreeMetadata
+
+    budget = _GEAR_SLOTS - 1
+    return SharedGDNTreeMetadata.create(
+        torch.zeros(rows, budget, dtype=torch.int64),
+        torch.full((rows,), num_nodes, dtype=torch.int32),
+        torch.zeros(rows, budget, dtype=torch.int32),
+        torch.full((rows,), accepted, dtype=torch.int32),
+        torch.arange(budget, dtype=torch.int64).repeat(rows, 1),
+        torch.full((rows,), 4, dtype=torch.int32),
+        3,
+        request_id="req-gear" if rows == 1 else tuple(f"req-gear-{i}" for i in range(rows)),
+        query_width=query_width,
+    )
+
+
+def _make_gear_builder():
+    device = torch.device("cpu")
+    builder = _make_builder(
+        device=device,
+        num_heads=32,
+        num_speculative_tokens=_GEAR_SLOTS - 1,
+        cudagraph_mode=CUDAGraphMode.FULL,
+        builder_cls=AscendGDNHostMetadataBuilder,
+    )
+    # The tree layout is normally sized by ``_resize_spec_buffers_for_tree``
+    # from ``tree_spec_config``; mirror its 65-slot result directly.
+    builder.use_spec_decode = True
+    builder.use_full_cuda_graph = True
+    builder.vllm_config.parallel_config.pipeline_parallel_size = 1
+    builder.vllm_config.scheduler_config.async_scheduling = False
+    builder.spec_tree_slots = _GEAR_SLOTS
+    builder.spec_conv_width = 3
+    builder.num_accepted_tokens = torch.zeros(1, dtype=torch.int32)
+    builder.spec_state_indices_tensor = torch.zeros((1, _GEAR_SLOTS), dtype=torch.int32)
+    builder.spec_init_state_indices = torch.zeros((1, _GEAR_SLOTS), dtype=torch.int32)
+    builder.spec_conv_window_rows = torch.zeros((_GEAR_SLOTS, 3), dtype=torch.int32)
+    builder.spec_conv_prefix_src = torch.zeros((1, 2), dtype=torch.int32)
+    from vllm_ascend.worker.v2.spec_decode.tree.state_rollback import allocate_tree_verify_plan_buffers
+
+    builder.spec_verify_plan_buffers = allocate_tree_verify_plan_buffers(_GEAR_SLOTS, 1, device)
+    # Production binds the stable tree-row buffers before the first FULL replay;
+    # the refresh path is only reachable through them.
+    builder.select_full_tree_inputs(True, {})
+    assert builder._using_full_tree_inputs
+    return builder
+
+
+def _gear_common(width, rows=1):
+    common = create_common_attn_metadata(
+        batch_spec=BatchSpec(seq_lens=[100] * rows, query_lens=[width] * rows),
+        block_size=16,
+        device=torch.device("cpu"),
+    )
+    # A tree verify owns one state page per node, so the page table carries
+    # the full ``1 + budget`` capacity even for a narrowed gear graph.
+    pages = torch.arange(10, 10 + _GEAR_SLOTS * rows, dtype=torch.int32).view(rows, _GEAR_SLOTS)
+    common.block_table_tensor = pages
+    return common
+
+
+@pytest.mark.parametrize("width", [17, 33, 49, 65])
+def test_shared_gdn_tree_binds_plan_at_the_gear_width(width):
+    tree = _make_shared_tree(width)
+    assert tree.slots == _GEAR_SLOTS
+    assert tree.width == width
+    assert tree.init_state_columns.shape == (1, _GEAR_SLOTS)
+    assert tree.conv_window_rows.shape == (_GEAR_SLOTS, 3)
+
+    state = torch.arange(_GEAR_SLOTS, dtype=torch.int32).view(1, _GEAR_SLOTS)
+    plan = tree.bind_plan(state, state.clone())
+    # Full-capacity identity tables, but the kernel stops after ``width`` cells.
+    assert plan.slots == _GEAR_SLOTS
+    assert plan.token_indices.tolist() == list(range(_GEAR_SLOTS))
+    assert plan.out_indices.tolist() == list(range(_GEAR_SLOTS))
+    assert plan.state_indices.tolist() == list(range(_GEAR_SLOTS))
+    assert plan.actual_seq_lengths.tolist() == [0, width]
+
+    # The state tables keep the full capacity: with an identity state table the
+    # bound init pages expose the whole [rows, slots] column table, not a
+    # narrowed one.
+    assert torch.equal(tree.bind_init_state_indices(state), tree.init_state_columns.to(torch.int32))
+
+    explicit = tree.bind_plan(state, state.clone(), row_width=_GEAR_SLOTS)
+    assert explicit.actual_seq_lengths.tolist() == [0, _GEAR_SLOTS]
+
+
+def test_shared_gdn_tree_width_defaults_to_capacity_and_is_validated():
+    full = _make_shared_tree(None)
+    assert full.query_width is None
+    assert full.width == _GEAR_SLOTS
+    state = torch.zeros((1, _GEAR_SLOTS), dtype=torch.int32)
+    assert full.bind_plan(state, state).actual_seq_lengths.tolist() == [0, _GEAR_SLOTS]
+
+    narrow = _make_shared_tree(17)
+    for bad in (0, -1, 66):
+        with pytest.raises(ValueError):
+            narrow.bind_plan(state, state, row_width=bad)
+        with pytest.raises(ValueError):
+            _make_shared_tree(bad)
+    with pytest.raises(ValueError):
+        # State tables must still carry the full capacity.
+        narrow.bind_plan(state[:, :17], state[:, :17])
+
+
+def test_full_tree_metadata_requires_matching_gear_width():
+    builder = _make_gear_builder()
+    accepted = torch.tensor([3], dtype=torch.int32)
+
+    def reusable(width, tree_width, drafts, rows=1, seq_lens=None):
+        common = _gear_common(width, rows)
+        tree = _make_shared_tree(tree_width, rows=rows)
+        return builder._can_reuse_full_tree_metadata(common, tree, accepted.repeat(rows), drafts, rows)
+
+    for width in (17, 33, 49, 65):
+        assert reusable(width, width, torch.tensor([width - 1], dtype=torch.int32))
+    # A gear graph never reads beyond its width, whatever the tree claims.
+    assert not reusable(17, 33, torch.tensor([16], dtype=torch.int32))
+    assert not reusable(17, 65, torch.tensor([16], dtype=torch.int32))
+    assert not reusable(65, 17, torch.tensor([64], dtype=torch.int32))
+    # Draft counts must describe the narrowed row, not the capacity.
+    assert not reusable(17, 17, torch.tensor([64], dtype=torch.int32))
+    assert not reusable(17, 17, torch.tensor([0], dtype=torch.int32))
+    # One-token (plain decode) rows take the generic path.
+    assert not reusable(1, 1, torch.tensor([0], dtype=torch.int32))
+
+
+def test_gear_width_change_rebinds_cached_full_tree_metadata_and_same_width_refreshes():
+    builder = _make_gear_builder()
+    accepted = torch.tensor([3], dtype=torch.int32)
+
+    def build(width, tree_width, num_nodes):
+        tree = _make_shared_tree(tree_width, num_nodes=num_nodes)
+        metadata = builder.build(
+            0,
+            _gear_common(width),
+            num_accepted_tokens=accepted,
+            num_decode_draft_tokens_cpu=torch.tensor([width - 1], dtype=torch.int32),
+            num_actual_reqs=1,
+            shared_gdn_tree=tree,
+        )
+        assert metadata.num_spec_decodes == 1
+        assert metadata.num_prefills == metadata.num_decodes == 0
+        assert metadata.spec_state_indices_tensor.shape == (1, _GEAR_SLOTS)
+        spec = metadata.spec_decode_metadata
+        assert spec.conv_window_rows.shape == (_GEAR_SLOTS, 3)
+        assert spec.verify_plan is not None
+        # All three length buffers describe the step's gear.
+        assert spec.verify_plan.actual_seq_lengths.tolist() == [0, width]
+        assert spec.spec_causal_conv1d.query_start_loc.tolist() == [0, width]
+        assert spec.actual_seq_lengths.tolist() == [0, width]
+        return metadata, spec
+
+    first, first_spec = build(17, 17, 16)
+    assert builder._full_tree_width == 17
+    assert builder.full_tree_width_rebinds == 0
+    # Same request, same width: the cached descriptor is refreshed in place.
+    refreshed, refreshed_spec = build(17, 17, 20)
+    assert refreshed is first
+    assert refreshed_spec.verify_plan is first_spec.verify_plan
+    assert builder._full_tree_width == 17
+    assert builder.full_tree_width_rebinds == 0
+
+    # Another gear: no warm descriptor for that width yet, so build once. The
+    # plan itself is the builder's stable (rows, slots) buffer, rewritten in place.
+    rebuilt, rebuilt_spec = build(33, 33, 30)
+    assert rebuilt is not first
+    assert rebuilt_spec.verify_plan is first_spec.verify_plan
+    assert builder._full_tree_width == 33
+    assert builder.full_tree_width_rebinds == 0
+
+    # Back to the narrow gear: its descriptor is still warm, so only the
+    # per-row lengths of the shared buffers are rewritten.
+    back, back_spec = build(17, 17, 16)
+    assert back is first
+    assert builder._full_tree_width == 17
+    assert builder.full_tree_width_rebinds == 1
+    assert back_spec.verify_plan.actual_seq_lengths.tolist() == [0, 17]
+
+    # And out again: the wide descriptor is still warm as well.
+    again, _ = build(33, 33, 30)
+    assert again is rebuilt
+    assert builder.full_tree_width_rebinds == 2
+
+    # The group refresh follows the step's width.
+    narrow = _gear_common(17)
+    wide = _gear_common(33)
+    assert builder.try_refresh_tree_group(narrow.block_table_tensor, narrow.seq_lens, _make_shared_tree(17), accepted) is first
+    assert builder.full_tree_width_rebinds == 3
+    assert builder.try_refresh_tree_group(wide.block_table_tensor, wide.seq_lens, _make_shared_tree(33), accepted) is rebuilt
+    assert builder.full_tree_width_rebinds == 4
+    # Not warm for another request.
+    other = replace(_make_shared_tree(17), request_id="req-other")
+    assert builder.try_refresh_tree_group(narrow.block_table_tensor, narrow.seq_lens, other, accepted) is None
+    assert builder.full_tree_width_rebinds == 4
+
+    # Binding another layout drops every warm descriptor.
+    builder.select_full_tree_inputs(False, {})
+    assert not builder._full_tree_by_width
+    builder.select_full_tree_inputs(True, {})
+    fresh, _ = build(17, 17, 16)
+    assert fresh is not first
+    assert builder.full_tree_width_rebinds == 4
+
+
+def test_gear_width_rebind_matches_a_from_scratch_build(monkeypatch):
+    monkeypatch.setenv("DV_VERIFY_WIDTH_CACHE", "1")
+    builder = _make_gear_builder()
+    accepted = torch.tensor([3], dtype=torch.int32)
+
+    def build(width, num_nodes, pages=10):
+        common = _gear_common(width)
+        common.block_table_tensor = torch.arange(pages, pages + _GEAR_SLOTS, dtype=torch.int32).view(1, _GEAR_SLOTS)
+        return builder.build(
+            0,
+            common,
+            num_accepted_tokens=accepted,
+            num_decode_draft_tokens_cpu=torch.tensor([width - 1], dtype=torch.int32),
+            num_actual_reqs=1,
+            shared_gdn_tree=_make_shared_tree(width, num_nodes=num_nodes),
+        )
+
+    build(17, 16)
+    build(33, 30)
+    back = build(17, 20, pages=40)
+    assert builder.full_tree_width_rebinds == 1
+    assert builder.full_tree_width_verify_checks == 1
+    assert builder.full_tree_width_verify_mismatches == 0
+    # The rebound descriptor is the one built first, now carrying this step's pages.
+    assert back.spec_state_indices_tensor.tolist() == [list(range(40, 40 + _GEAR_SLOTS))]
+    assert back.spec_decode_metadata.verify_plan.actual_seq_lengths.tolist() == [0, 17]
+    # Per-token parent state pages follow this step's tree, not the state row.
+    assert back.spec_decode_metadata.init_state_indices.shape == (1, _GEAR_SLOTS)
+
+    # A same-width refresh does not rebind, so there is nothing to verify.
+    same = build(17, 16, pages=40)
+    assert same is back
+    assert builder.full_tree_width_verify_checks == 1
+
+

@@ -18,7 +18,6 @@
 #
 from collections.abc import Callable, Mapping
 from contextlib import contextmanager
-from dataclasses import replace
 from typing import Any
 
 import torch
@@ -38,6 +37,7 @@ from vllm.v1.worker.gpu.ubatch_utils import UBatchRunner
 from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
+from vllm_ascend.attention.tree_spec import register_tree_query_widths
 from vllm_ascend.compilation.acl_graph import (
     set_graph_params,
     update_full_graph_params,
@@ -49,6 +49,12 @@ from vllm_ascend.compilation.updatable_graph import (
 )
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
 from vllm_ascend.utils import use_updatable_graph, vllm_version_is
+from vllm_ascend.worker.v2.spec_decode.tree.admitted_width import (
+    full_width_remap,
+    gear_capture_descs,
+    served_gears,
+    token_keyed_candidates,
+)
 from vllm_ascend.worker.v2.utils import communicator_switch
 
 
@@ -115,8 +121,29 @@ class ModelAclGraphManager(ModelCudaGraphManager):
         if super().needs_capture():
             set_graph_params(self.capture_sizes)
 
+    @property
+    def admitted_gears(self) -> tuple[int, ...]:
+        """Token widths of captured FULL graphs that verify a tau-pruned tree.
+
+        A gear ``w`` runs ``w`` rows per request; the admitted nodes are the
+        first ``k`` slots, so ``w >= 1 + k`` verifies the whole admitted tree.
+        With ``tree_spec_config.tau`` the manager captures one graph per gear
+        width (``_init_candidates``); the tree inputs of every width follow
+        the general per-width GDN metadata path. Until capture completes no
+        gear is advertised and the model runner keeps the full width.
+
+        Only a gear whose graph holds ``max_num_reqs`` requests is advertised
+        (``served_gears``), so no batch is ever dropped to eager by narrowing.
+        """
+        return served_gears(
+            (desc for desc in self.graphs if desc.cg_mode == CUDAGraphMode.FULL),
+            self.decode_query_len,
+            self.max_num_reqs,
+        )
+
     def _init_candidates(self) -> None:
         super()._init_candidates()
+        from vllm_ascend.ascend_config import get_tree_spec_config
         from vllm_ascend.worker.v2.spec_decode.tree.shape import TreeShape
 
         tree_shape = TreeShape.from_config(self.vllm_config)
@@ -127,15 +154,30 @@ class ModelAclGraphManager(ModelCudaGraphManager):
         # with the uniform target topology so the correct Tree mask is fixed
         # in the graph. Separate decode routines are already request-shaped.
         query_len = tree_shape.target_verification_width
-        remap = {}
-        for desc in self._capture_descs.get(CUDAGraphMode.FULL, ()):
-            if desc.uniform_token_count == query_len:
-                remap[desc] = desc
-            elif desc.uniform_token_count is None and desc.num_tokens % query_len == 0:
-                num_reqs = desc.num_tokens // query_len
-                if 0 < num_reqs <= self.max_num_reqs:
-                    remap[desc] = replace(desc, num_reqs=num_reqs, uniform_token_count=query_len)
         self._capture_descs.pop(CUDAGraphMode.PIECEWISE, None)
+        if (tree_config := get_tree_spec_config(self.vllm_config)) is not None and tree_config.tau > 0:
+            # A tau-pruned tree only needs the rows of its admitted nodes, so
+            # every capture size is also captured as a narrower gear: one graph
+            # per (size, gear) that splits the size into uniform requests. The
+            # gears are derived from the raw capture sizes because the core
+            # rounds them all up to the query length. The dispatch table then
+            # serves the smallest graph of the batch's gear.
+            descs = gear_capture_descs(
+                self._capture_descs.get(CUDAGraphMode.FULL, ()),
+                self.compilation_config.cudagraph_capture_sizes or (),
+                query_len,
+                self.max_num_reqs,
+            )
+            self._capture_descs[CUDAGraphMode.FULL] = descs
+            # Cores with a separate decode routine keep their descriptors here.
+            if (decode_descs := getattr(self, "_decode_descs", None)) is not None:
+                decode_descs.clear()
+            self._candidates = token_keyed_candidates(descs, self.lora_capture_cases)
+            # The tree mask of each graph is sized by its own width; the mask
+            # builder views the full-width layout through these widths.
+            register_tree_query_widths([query_len, *(d.uniform_token_count for d in descs)])
+            return
+        remap = dict(full_width_remap(self._capture_descs.get(CUDAGraphMode.FULL, ()), query_len, self.max_num_reqs))
         if CUDAGraphMode.FULL in self._capture_descs:
             self._capture_descs[CUDAGraphMode.FULL] = list(remap.values())
         for key, candidates in self._candidates.items():

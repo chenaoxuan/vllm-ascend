@@ -1,3 +1,5 @@
+from collections.abc import Iterable
+
 import torch
 from vllm.config import VllmConfig
 
@@ -22,6 +24,50 @@ def tree_mask_query_capacity() -> int | None:
     """
     tree_config = get_tree_spec_config()
     return None if tree_config is None else tree_config.budget + 1
+
+
+_CAPTURED_TREE_WIDTHS: frozenset[int] | None = None
+
+
+def register_tree_query_widths(widths: Iterable[int]) -> None:
+    """Pin the tree widths the graph manager is about to capture.
+
+    The mask builder runs inside graph capture and replay, where the
+    VllmConfig context is not guaranteed to be set, so the manager hands over
+    the widths of the graphs it captures instead of the builder re-deriving
+    them from the compilation config.
+    """
+    global _CAPTURED_TREE_WIDTHS
+    _CAPTURED_TREE_WIDTHS = frozenset(int(w) for w in widths)
+
+
+def tree_query_widths() -> frozenset[int]:
+    """Root-inclusive widths a tree verification batch may be shaped as.
+
+    ``1 + budget`` always. With ``tree_spec_config.tau`` every captured size
+    below it is a gear as well: the graph manager captures it as a uniform
+    tree of that width (``admitted_width.gear_capture_descs``), so a batch of
+    ``k x w`` rows verifies ``k`` trees of ``w - 1`` admitted slots.
+    """
+    tree_config = get_tree_spec_config()
+    if tree_config is None:
+        return frozenset()
+    full = tree_config.budget + 1
+    if tree_config.tau <= 0 or _CAPTURED_TREE_WIDTHS is None:
+        return frozenset((full,))
+    return _CAPTURED_TREE_WIDTHS | {full}
+
+
+def tree_batch_width(num_tokens: int, num_decode: int) -> int | None:
+    """Per-request width when ``num_tokens`` is ``num_decode`` equal tree rows.
+
+    ``None`` unless every request runs the same captured tree width; a batch
+    of per-request truncated drafts is not tree shaped even when it divides.
+    """
+    if num_decode <= 0 or num_tokens <= 0 or num_tokens % num_decode:
+        return None
+    width = num_tokens // num_decode
+    return width if width in tree_query_widths() else None
 
 
 def tree_decode_threshold(vllm_config: VllmConfig | None = None) -> int:
@@ -52,31 +98,27 @@ def dummy_tree_visibility(
 
 
 def tree_verify_shape(num_tokens: int) -> tuple[int, int] | None:
-    """``(num_decode, 1+budget)`` when the batch is tree-verify shaped."""
-    tree_q = tree_mask_query_capacity()
-    if tree_q is None or tree_q <= 0 or num_tokens < tree_q or num_tokens % tree_q != 0:
-        return None
-    n_dec = num_tokens // tree_q
-    if n_dec <= 0:
-        return None
-    return n_dec, tree_q
+    """``(num_decode, width)`` of the widest tree width dividing ``num_tokens``."""
+    for width in sorted(tree_query_widths(), reverse=True):
+        if num_tokens >= width and num_tokens % width == 0:
+            return num_tokens // width, width
+    return None
 
 
 def is_tree_verification_capture_shape(num_tokens: int, num_reqs: int) -> bool:
-    """Dummy FULL capture only needs the tree layout for ``k × (1+budget)``."""
-    shaped = tree_verify_shape(num_tokens)
-    return shaped is not None and shaped[0] == num_reqs
+    """Dummy FULL capture only needs the tree layout for ``k × width`` rows."""
+    return tree_batch_width(num_tokens, num_reqs) is not None
 
 
 def seq_lens_are_tree_query(seq_lens: torch.Tensor | None, num_decode: int) -> bool:
-    """Dummy FULL capture sets seq_len == query_len; tree verify is 1+budget."""
-    tree_q = tree_mask_query_capacity()
-    if tree_q is None or seq_lens is None or num_decode <= 0:
+    """Dummy FULL capture sets seq_len == query_len, a captured tree width."""
+    if seq_lens is None or num_decode <= 0:
         return False
     sl = seq_lens[:num_decode]
     if sl.numel() != num_decode or sl.device.type != "cpu":
         return False
-    return all(v == tree_q for v in sl.tolist())
+    widths = tree_query_widths()
+    return bool(widths) and all(int(v) in widths for v in sl.tolist())
 
 
 def is_draft_forward() -> bool:

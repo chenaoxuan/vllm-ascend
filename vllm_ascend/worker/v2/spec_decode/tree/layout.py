@@ -11,7 +11,9 @@ class TreeLayout:
         node_id: vertex id including root (root=0, draft nodes 1..N).
         slot: non-root layout index ``0..budget-1`` for node ``slot+1``.
         parent_id: parent ``node_id`` of a non-root node.
-        num_nodes: number of valid non-root nodes.
+        num_nodes: number of valid non-root nodes. With ``tree_spec_config.tau``
+            this is the admitted count and the valid nodes are exactly the
+            first ``num_nodes`` slots.
         spec_num: draft depth dimension of ``draft_logits``.
 
     Slot-indexed (non-root): tokens, depths, parents, visibility, num_nodes.
@@ -36,6 +38,10 @@ class TreeLayout:
     visibility: torch.Tensor
     first_child: torch.Tensor
     next_sibling: torch.Tensor
+    # Optional confidence field (``tree_spec_config.tau``): cumulative
+    # log-probability of every selected node in the builder's selection order.
+    # Absent (None) keeps the upstream layout untouched.
+    node_scores: torch.Tensor | None = None
 
     def verifiable_draft_node_counts(self, query_start_loc: torch.Tensor, cu_num_logits: torch.Tensor) -> torch.Tensor:
         """Bound each tree by its actual target query and logit rows on device.
@@ -43,6 +49,11 @@ class TreeLayout:
         Root occupies row zero in both intervals. A truncated verification
         therefore exposes only a topological prefix of the stored draft tree.
         The links remain unchanged; traversal skips children outside this bound.
+
+        With ``tree_spec_config.tau`` the builder selects by non-increasing
+        cumulative score, so ``num_nodes`` is the admitted count and the first
+        ``num_nodes`` node ids are exactly the admitted nodes; any shorter row
+        bound exposes the highest-scoring ancestor-closed prefix of them.
         """
         num_reqs = self.tokens.shape[0]
         query_counts = query_start_loc[1 : num_reqs + 1] - query_start_loc[:num_reqs]

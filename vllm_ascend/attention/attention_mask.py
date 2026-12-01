@@ -72,6 +72,9 @@ class AttentionMaskBuilder:
         self._tree_attn_mask: torch.Tensor | None = None
         self._tree_spec_caps: tuple[int, int, int] | None = None
         self._tree_mask_cache_key: tuple | None = None
+        # (source, width, view) of the admitted slot prefix last handed to the
+        # tree mask cache.
+        self._tree_vis_view: tuple[torch.Tensor, int, torch.Tensor] | None = None
 
     def configure_tree_mask(self, max_num_decode: int, query_len: int, kv_len: int) -> None:
         """Pin max mask shape from VllmConfig (capture does not always have it)."""
@@ -138,7 +141,7 @@ class AttentionMaskBuilder:
                 if for_capture and not tree_shaped:
                     return self.get_splitfuse_attn_mask()
                 if tree_shaped and tree_visibility.shape[-1] > width - 1:
-                    tree_visibility = tree_visibility[:, : width - 1, : width - 1]
+                    tree_visibility = self._narrowed_tree_visibility(tree_visibility, width - 1)
                 return self.get_tree_attention_mask(
                     tree_visibility,
                     seq_lens,
@@ -151,6 +154,22 @@ class AttentionMaskBuilder:
             return self.get_attn_mask(2048, torch.bool)
 
         return self.get_splitfuse_attn_mask()
+
+    def _narrowed_tree_visibility(self, tree_visibility: torch.Tensor, width: int) -> torch.Tensor:
+        """View ``[B, :width, :width]`` through one object per (source, width).
+
+        ``get_tree_attention_mask`` keys its cache on the identity of the
+        visibility tensor so the attention groups after the first reuse the
+        filled mask. Slicing per call minted a fresh view for every group, so
+        a narrowed step filled the tree mask once per attention group.
+        """
+        cached = self._tree_vis_view
+        if cached is not None and cached[0] is tree_visibility and cached[1] == width:
+            return cached[2]
+        view = tree_visibility[:, :width, :width]
+        # The source stays referenced: its identity is part of the key.
+        self._tree_vis_view = (tree_visibility, width, view)
+        return view
 
     def get_tree_attention_mask(
         self,

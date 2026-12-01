@@ -17,6 +17,7 @@
 # This file is a part of the vllm-ascend project.
 #
 
+import functools
 import inspect
 import logging
 from collections.abc import Mapping
@@ -107,7 +108,7 @@ from vllm_ascend.observability.runtime_guard.hooks import (
     runtime_guard_step,
 )
 from vllm_ascend.observability.runtime_guard.processor import RuntimeGuardProcessor
-from vllm_ascend.ops.rotary_embedding import set_cos_and_sin, update_cos_sin
+from vllm_ascend.ops.rotary_embedding import reuse_cos_sin_prefix, set_cos_and_sin, update_cos_sin
 from vllm_ascend.ops.triton.spec_decode.fused_spec_prep import fused_tree_spec_prep, prepare_tree_decode_inputs
 from vllm_ascend.utils import (
     create_hccl_pg_options,
@@ -140,9 +141,18 @@ from vllm_ascend.worker.v2.spec_decode import init_speculator
 from vllm_ascend.worker.v2.spec_decode.tree.admitted_prerun import (
     PrerunStats,
     PrerunStep,
+    SpeculationAborted,
+    SpeculativeState,
+    capacity_slot_prefix,
+    compare_attn_metadata,
     compare_input_batches,
+    describe_mismatch,
     predict_descriptor,
+    predict_width,
     prerun_enabled,
+    set_speculative_checkpoint,
+    speculation_enabled,
+    values_equal,
     verify_prerun_enabled,
 )
 from vllm_ascend.worker.v2.spec_decode.tree.admitted_width import (
@@ -193,6 +203,8 @@ class NPUModelRunner(GPUModelRunner):
         self._target_uses_flashmla = False
         # Host work of the current step pre-run at tree capacity (tau gears).
         self._prerun_step: PrerunStep | None = None
+        # The width the last verification step ran at; predicts the next one.
+        self._spec_prev_width: int | None = None
         # #56492: inherited dummy runs inspect this even on non-VMM platforms.
         self.extensible_kv_cache = None
         # FusedMoE can be constructed by the parent initializer and reads this
@@ -313,6 +325,7 @@ class NPUModelRunner(GPUModelRunner):
                 )
             self._admitted_stats = AdmittedWidthStats()
             self._prerun_stats = PrerunStats()
+            self._prerun_cu_num_logits = None
         # AscendInputBuffers has extra `seq_lens_cpu` attribute.
         # so reinitialize input_buffers here.
         self.input_buffers: AscendInputBuffers = AscendInputBuffers(
@@ -433,6 +446,8 @@ class NPUModelRunner(GPUModelRunner):
                     num_new_sampled_tokens=self.model_state.num_new_sampled_tokens_per_step,
                     block_t=triton.next_power_of_2(self.decode_query_len),
                 )
+            # Lets a step reuse the state preparation made for the predicted width.
+            self._install_speculative_state_hooks()
 
     @runtime_guard_sample_tokens
     def sample_tokens(self, grammar_output):
@@ -860,6 +875,11 @@ class NPUModelRunner(GPUModelRunner):
                 )
                 forward_failed = False
             finally:
+                step = self._prerun_step
+                if step is not None and step.spec is not None:
+                    # A step that failed before its graph replay leaves the
+                    # device tasks of the speculative build to retire here.
+                    self._retire_speculative_build(step.spec)
                 self._prerun_step = None
                 finish_execution = getattr(self.model_state, "finish_execution", None)
                 if finish_execution is not None:
@@ -911,7 +931,12 @@ class NPUModelRunner(GPUModelRunner):
         step = None
         if readback.pending and self._prerun_supported():
             step = self._prerun_capacity(scheduler_output)
-        admitted = readback.take()
+            polled = self._maybe_speculate(step) if step.input_batch is not None else None
+            # The speculative preparation polls the read-back between its
+            # sub-steps; it only owns ``k`` once it has seen it.
+            admitted = polled if polled is not None else readback.take()
+        else:
+            admitted = readback.take()
         if admitted is None:
             return scheduler_output
         budget = self.tree_shape.draft_node_budget
@@ -925,14 +950,311 @@ class NPUModelRunner(GPUModelRunner):
         if self._admitted_stats.steps % 50 == 0:
             logger.info("tau admitted nodes: %s", self._admitted_stats.summary())
             logger.info("tau prerun: %s", self._prerun_stats.summary())
+        spec = step.spec if step is not None else None
+        if spec is not None:
+            # The preparation survived, so ``k`` has not contradicted it.
+            if width == spec.hint:
+                self._prerun_stats.spec_hit += 1
+                self._spec_prev_width = width
+                if spec.hint is None:
+                    if step.input_batch is not None:
+                        self._prerun_stats.reused_capacity += 1
+                    return scheduler_output
+                return step.narrowed
+            self._prerun_stats.spec_miss += 1
+            self._discard_speculative(step, restore_inputs=True)
         if width is None:
             if step is not None and step.input_batch is not None:
                 self._prerun_stats.reused_capacity += 1
+            self._spec_prev_width = None
             return scheduler_output
         narrowed = narrow_scheduler_output(scheduler_output, width, budget=budget)
         if step is not None and step.input_batch is not None:
             self._prerun_narrow(step, narrowed)
+        self._spec_prev_width = width
         return narrowed
+
+    def _maybe_speculate(self, step: PrerunStep) -> dict[str, int] | None:
+        """Prepare the step for the predicted width while ``k`` is still in flight.
+
+        The admitted counts are polled between the sub-steps of the preparation
+        (``speculative_checkpoint``): as soon as they arrive and agree with the
+        prediction the preparation is kept and the step reuses it; if they
+        disagree the preparation is dropped and what it wrote is restored, so
+        the caller runs the regular path. Returns the counts once they were
+        seen (the read-back is consumed by then), ``None`` while they are
+        still pending or when nothing was attempted.
+        """
+        so = step.scheduler_output
+        spec = None
+        try:
+            if not (
+                speculation_enabled()
+                and step.input_batch is not None
+                and step.desc is not None
+                and step.desc.cg_mode == CUDAGraphMode.FULL
+                and not has_kv_transfer_group()
+            ):
+                return None
+            budget = self.tree_shape.draft_node_budget
+            gears = getattr(self.cudagraph_manager, "admitted_gears", ())
+            hint = predict_width(self._spec_prev_width, gears)
+            self._prerun_stats.spec_attempt += 1
+            if hint is not None:
+                narrowed = narrow_scheduler_output(so, hint, budget=budget)
+                brs, uniform = self.gather_batch_req_state(narrowed, False)
+                if brs is None or not self._derive_narrowed_supported(step, brs, narrowed):
+                    return None
+                # The derivation adjusts these for the predicted width.
+                snapshot = {
+                    "seq_lens": self.input_buffers.seq_lens.clone(),
+                    "query_start_loc": self.input_buffers.query_start_loc.clone(),
+                    "seq_lens_cpu": self.input_buffers.seq_lens_cpu.clone(),
+                }
+                # Lets the narrow preparation reuse this request state.
+                step.narrowed = narrowed
+                step.narrow_batch_req_state = brs
+                step.narrow_uniform = uniform
+                spec = SpeculativeState(hint, so, snapshot=snapshot)
+                step.spec = spec
+                self._prerun_narrow(step, narrowed)
+                if not step.derived:
+                    # Prepared from scratch: the capacity rows are gone too,
+                    # the regular path starts over.
+                    self._discard_speculative(step, restore_inputs=False)
+                    step.clear_capacity_inputs()
+                    step.clear_narrow()
+                    return None
+                spec.derived = True
+                ib, bt, slot, desc = (
+                    step.narrow_input_batch,
+                    step.narrow_block_tables,
+                    step.narrow_slot_mappings,
+                    step.narrow_desc,
+                )
+            else:
+                spec = SpeculativeState(None, so)
+                step.spec = spec
+                ib, bt, slot, desc = step.input_batch, step.block_tables, step.slot_mappings, step.desc
+            self._prerun_state(step, spec, ib, bt, slot, desc)
+        except SpeculationAborted:
+            self._prerun_stats.spec_abort += 1
+            self._discard_speculative(step, restore_inputs=True)
+        except Exception:
+            self._prerun_stats.spec_abort += 1
+            logger.warning("tau prerun: speculative preparation failed; using the regular path", exc_info=True)
+            self._discard_speculative(step, restore_inputs=True)
+        else:
+            if spec is not None and not spec.complete:
+                self._prerun_stats.spec_abort += 1
+                self._discard_speculative(step, restore_inputs=True)
+        return spec.admitted if spec is not None else None
+
+    def _prerun_state(
+        self,
+        step: PrerunStep,
+        spec: SpeculativeState,
+        input_batch,
+        block_tables,
+        slot_mappings,
+        desc,
+    ) -> None:
+        """``preprocess_state`` and ``prepare_attn`` of the step for the predicted width.
+
+        The read-back is polled before each of them; once ``k`` is known and
+        matches, the rest of the preparation no longer needs to stop. The
+        mamba state indices the preprocess kernel advances depend on the row
+        count, so they are snapshotted first and restored on a wrong
+        prediction. ``DV_VERIFY_PRERUN`` rebuilds the metadata the regular
+        way and compares it leaf by leaf.
+        """
+        state = self.model_state
+        spec.attn_groups = self.attn_groups
+        spec.kv_cache_config = self.kv_cache_config
+        spec.cg_mode = desc.cg_mode
+        # The step's hooks only hand these results out to a call on exactly
+        # the inputs they were built with.
+        spec.input_batch = input_batch
+        spec.block_tables = block_tables
+        spec.slot_mappings = slot_mappings
+        spec.desc = desc
+        budget = self.tree_shape.draft_node_budget
+        gears = getattr(self.cudagraph_manager, "admitted_gears", ())
+        if getattr(state, "_align_mode", False):
+            idx = input_batch.idx_mapping[: input_batch.num_reqs]
+            spec.snapshot["mamba_state_idx"] = state._mamba_state_idx_gpu[idx].clone()
+            spec.snapshot["num_accepted"] = state.num_accepted_tokens_gpu[idx].clone()
+        readback = self.draft_tokens_handler.admitted
+
+        def checkpoint() -> None:
+            if spec.admitted is not None:
+                return
+            admitted = readback.poll()
+            if admitted is None:
+                return
+            spec.admitted = admitted
+            width = resolve_narrowed_width(step.scheduler_output, admitted, budget=budget, gears=gears)
+            if width != spec.hint:
+                raise SpeculationAborted(spec.hint, width)
+
+        set_speculative_checkpoint(checkpoint)
+        try:
+            checkpoint()
+            type(state).preprocess_state(
+                state, input_batch, block_tables, self.kv_cache_config, self.req_states.num_computed_tokens.gpu
+            )
+            spec.preprocess_done = True
+            checkpoint()
+            spec.build_started = True
+            prepared = type(state).prepare_attn(
+                state,
+                input_batch,
+                desc.cg_mode,
+                block_tables,
+                slot_mappings,
+                self.attn_groups,
+                self.kv_cache_config,
+                for_capture=False,
+            )
+        finally:
+            set_speculative_checkpoint(None)
+        if verify_prerun_enabled():
+            self._retire_speculative_build(spec)
+            rebuilt = type(state).prepare_attn(
+                state,
+                input_batch,
+                desc.cg_mode,
+                block_tables,
+                slot_mappings,
+                self.attn_groups,
+                self.kv_cache_config,
+                for_capture=False,
+            )
+            spec.build_started = True
+            spec.build_retired = False
+            diffs = compare_attn_metadata(prepared, rebuilt)
+            if diffs:
+                self._prerun_stats.verify_fail += 1
+                logger.error(
+                    "tau prerun: speculative attention metadata differs from the regular one in %s", diffs[:20]
+                )
+                raise RuntimeError(f"tau prerun verification failed: {diffs[:20]}")
+            logger.info("tau prerun: speculative attention metadata verified against the regular one")
+            prepared = rebuilt
+        spec.prepared_attn = prepared
+        spec.complete = True
+
+    def _retire_speculative_build(self, spec: SpeculativeState) -> None:
+        """Retire the device tasks of a speculative build that is not replayed."""
+        if not (spec.build_started and not spec.build_retired):
+            return
+        device_metadata = getattr(self.model_state, "device_metadata", None)
+        if device_metadata is not None:
+            device_metadata.finish_replay()
+        spec.build_retired = True
+
+    def _discard_speculative(self, step: PrerunStep, *, restore_inputs: bool) -> None:
+        """Drop the speculative preparation of ``step`` and undo what it wrote.
+
+        The mamba state indices are always put back when the preprocess ran
+        and was not consumed: they depend on the row count. The derived narrow
+        inputs are only restored when the caller is about to prepare another
+        width from the capacity rows (``restore_inputs``); once the step runs
+        at the admitted width they are simply forgotten.
+        """
+        spec = step.spec
+        step.spec = None
+        if spec is None:
+            return
+        self._retire_speculative_build(spec)
+        snapshot = spec.snapshot
+        if spec.preprocess_done and not spec.preprocess_consumed and "mamba_state_idx" in snapshot:
+            state = self.model_state
+            # Indexed assignment: indexing with a tensor yields a copy, so a
+            # ``copy_`` into it would leave the slots advanced.
+            idx = spec.input_batch.idx_mapping[: spec.input_batch.num_reqs]
+            state._mamba_state_idx_gpu[idx] = snapshot["mamba_state_idx"]
+            state.num_accepted_tokens_gpu[idx] = snapshot["num_accepted"]
+        if restore_inputs and spec.derived:
+            self.input_buffers.seq_lens.copy_(snapshot["seq_lens"])
+            self.input_buffers.query_start_loc.copy_(snapshot["query_start_loc"])
+            self.input_buffers.seq_lens_cpu.copy_(snapshot["seq_lens_cpu"])
+            if step.input_batch is not None:
+                reuse_cos_sin_prefix(step.input_batch.num_tokens_after_padding)
+            if step.narrow_slots_written and step.input_batch is not None:
+                # The narrow slot computation replaced the capacity rows
+                # beyond its width with the padding id. The caller is about
+                # to prepare another width from the capacity inputs (or to
+                # run at capacity), so the capacity rows have to come back
+                # first; the inputs they are computed from are restored.
+                step.block_tables, step.slot_mappings = self._prepare_attn_impl(
+                    step.input_batch, block_tables=step.block_tables
+                )
+                step.narrow_slots_written = False
+                self._prerun_stats.slot_restored += 1
+        spec.prepared_attn = None
+        spec.complete = False
+        if spec.derived:
+            step.clear_narrow()
+
+    def _install_speculative_state_hooks(self) -> None:
+        """Let the step's state preparation reuse the speculative one.
+
+        ``preprocess_state`` and ``prepare_attn`` of the model state are
+        wrapped on the instance. With a speculative preparation in place they
+        hand out its results when the call is for exactly the inputs it ran
+        on; any other call drops the preparation and runs the real thing, so
+        the hooks only change when the work happens, never what is computed.
+        """
+        state = self.model_state
+        for name in ("preprocess_state", "prepare_attn"):
+            if getattr(getattr(state, name), "_speculative_hook", False):
+                continue
+            hook = self._speculative_state_hook(name)
+            hook._speculative_hook = True
+            setattr(state, name, hook)
+
+    def _speculative_state_hook(self, name: str):
+        method = getattr(type(self.model_state), name)
+
+        @functools.wraps(method)
+        def hook(*args, **kwargs):
+            state = self.model_state
+            # Resolved per call: the diagnostics wrap the class method late.
+            method = getattr(type(state), name)
+            step = getattr(self, "_prerun_step", None)
+            spec = step.spec if step is not None else None
+            if spec is None:
+                return method(state, *args, **kwargs)
+            bound = None
+            try:
+                bound = inspect.signature(method).bind(state, *args, **kwargs)
+                bound.apply_defaults()
+                a = bound.arguments
+            except (TypeError, ValueError):
+                bound = None
+            if bound is not None and name == "preprocess_state":
+                if spec.consume_preprocess(a["input_batch"], a["block_tables"], a["kv_cache_config"]):
+                    return None
+            elif bound is not None and spec.consume_prepare_attn(
+                a["input_batch"],
+                a["cudagraph_mode"],
+                a["block_tables"],
+                a["slot_mappings"],
+                a["attn_groups"],
+                a["kv_cache_config"],
+                a["for_capture"],
+                a["ubatch_idx"],
+                a["model_specific_attn_metadata"],
+            ):
+                self._prerun_stats.state_reused += 1
+                state.attn_metadata = spec.prepared_attn
+                return spec.prepared_attn
+            self._prerun_stats.state_drop += 1
+            self._discard_speculative(step, restore_inputs=False)
+            return method(state, *args, **kwargs)
+
+        return hook
 
     def _prerun_supported(self) -> bool:
         """Configurations in which the pre-run mirrors the core step exactly.
@@ -1039,12 +1361,20 @@ class NPUModelRunner(GPUModelRunner):
             else:
                 step.derived = True
                 self._prerun_stats.derived += 1
-            # Block tables depend on the request set only; slot mappings also
-            # on the row count and are always recomputed.
+            # Block tables depend on the request set only. Slot mappings also
+            # depend on the row count, but a derived batch is a row prefix of
+            # the capacity batch, so its rows are already in the slot buffer.
             block_tables = None
             if ib.num_reqs_after_padding == step.input_batch.num_reqs_after_padding:
                 block_tables = step.block_tables
-            block_tables, slot_mappings = self._prepare_attn_impl(ib, block_tables=block_tables)
+            slot_mappings = capacity_slot_prefix(step, ib, block_tables)
+            if slot_mappings is None:
+                block_tables, slot_mappings = self._prepare_attn_impl(ib, block_tables=block_tables)
+                # The kernel padded every row beyond this width: the capacity
+                # rows are gone until they are computed again.
+                step.narrow_slots_written = True
+            else:
+                self._prerun_stats.slot_reused += 1
             step.narrowed = narrowed
             step.narrow_batch_req_state = brs
             step.narrow_uniform = uniform
@@ -1138,7 +1468,9 @@ class NPUModelRunner(GPUModelRunner):
         cu_num_logits_np = np.empty(num_reqs + 1, dtype=np.int32)
         cu_num_logits_np[0] = 0
         np.cumsum(num_logits, out=cu_num_logits_np[1:])
-        cu_num_logits = async_copy_to_gpu(cu_num_logits_np, device=self.device)
+        if self._prerun_cu_num_logits is None:
+            self._prerun_cu_num_logits = torch.empty(self.max_num_reqs + 1, dtype=torch.int32, device=self.device)
+        cu_num_logits = async_copy_to_gpu(cu_num_logits_np, out=self._prerun_cu_num_logits[: num_reqs + 1])
 
         query_start_loc_np = np.empty(self.max_num_reqs + 2, dtype=np.int32)
         query_start_loc_np[0] = 0
@@ -1199,7 +1531,11 @@ class NPUModelRunner(GPUModelRunner):
         ib.max_seq_len_np = brs.max_seq_len_np
         ib.input_ids = self.input_buffers.input_ids[:num_tokens_after_padding]
         ib.positions = self.input_buffers.positions[:num_tokens_after_padding]
-        ib.is_padding = self.prepare_padding_mask(num_tokens, num_tokens_after_padding)
+        if num_tokens_after_padding <= full.num_tokens:
+            # Every narrow row is a valid capacity row, already marked so.
+            ib.is_padding = self.input_buffers.is_padding[:num_tokens_after_padding]
+        else:
+            ib.is_padding = self.prepare_padding_mask(num_tokens, num_tokens_after_padding)
         ib.logits_indices = full.logits_indices[:total_num_logits]
         ib.cu_num_logits = cu_num_logits
         ib.cu_num_logits_np = cu_num_logits_np
@@ -1207,23 +1543,52 @@ class NPUModelRunner(GPUModelRunner):
         ib.attn_state = attn_state
         ib.tree_target_graph_desc = desc
         ib.kv_cache_positions = self.input_buffers.kv_cache_positions[:num_tokens_after_padding]
-        update_cos_sin(ib.positions)
+        # The capacity run filled the RoPE tables from the same positions for
+        # all of its rows; the narrow rows are their prefix.
+        if not reuse_cos_sin_prefix(num_tokens_after_padding):
+            update_cos_sin(ib.positions)
         return ib
 
     def _verify_prerun(self, step: PrerunStep) -> None:
         """Recompute the derived batch the regular way and compare every field."""
         ref = self._prepare_inputs_impl(step.narrowed, step.narrow_batch_req_state, step.narrow_desc)
-        block_tables, slot_mappings = self._prepare_attn_impl(ref)
+        # The recomputation goes to a scratch buffer: the derived slot mappings
+        # are a view of the capacity rows of the persistent one, and the slot
+        # kernel pads every row beyond the batch it is given.
+        scratch = self._verify_slot_scratch()
+        block_tables, slot_mappings = self._prepare_attn_impl(ref, slot_out=scratch)
         diffs = compare_input_batches(step.narrow_input_batch, ref)
-        if step.narrow_block_tables is not None and not torch.equal(step.narrow_block_tables, block_tables):
+        # ``block_tables`` is a tuple of tensors (one per KV cache group), so the
+        # comparison recurses; the identity short circuit keeps same-object
+        # results free of device reads.
+        if not values_equal(step.narrow_block_tables, block_tables):
             diffs.append("block_tables")
-        if not torch.equal(step.narrow_slot_mappings, slot_mappings):
+        if not values_equal(step.narrow_slot_mappings, slot_mappings):
             diffs.append("slot_mappings")
+            logger.error(
+                "tau prerun: slot mapping differences: %s",
+                describe_mismatch(step.narrow_slot_mappings, slot_mappings),
+            )
         if diffs:
             self._prerun_stats.verify_fail += 1
-            logger.error("tau prerun: derived batch differs from the regular one in %s", diffs)
+            logger.error(
+                "tau prerun: derived batch differs from the regular one in %s (rows=%d, narrow_slots_written=%s)",
+                diffs,
+                step.narrow_input_batch.num_tokens_after_padding,
+                step.narrow_slots_written,
+            )
             raise RuntimeError(f"tau prerun verification failed: {diffs}")
         logger.info("tau prerun: derived batch verified against the regular one")
+
+    def _verify_slot_scratch(self):
+        """A slot buffer for ``DV_VERIFY_PRERUN`` recomputations, never replayed."""
+        scratch = getattr(self, "_verify_slot_buffer", None)
+        persistent = self.block_tables.slot_mappings
+        if scratch is None or scratch.shape != persistent.shape:
+            self._verify_slot_buffer = scratch = torch.zeros(
+                persistent.shape, dtype=persistent.dtype, device=persistent.device
+            )
+        return scratch
 
     def _maybe_send_draft_kv(self, scheduler_output: SchedulerOutput) -> None:
         """Write draft KV on P, then let D pull the exact allocated cache pages."""
@@ -1702,8 +2067,13 @@ class NPUModelRunner(GPUModelRunner):
                 return step.block_tables, step.slot_mappings
         return self._prepare_attn_impl(input_batch)
 
-    def _prepare_attn_impl(self, input_batch, block_tables=None):
-        """Use unique kv_cache_positions for tree spec KV mapping; RoPE stays on positions."""
+    def _prepare_attn_impl(self, input_batch, block_tables=None, slot_out=None):
+        """Use unique kv_cache_positions for tree spec KV mapping; RoPE stays on positions.
+
+        ``slot_out`` receives the slot mappings instead of the persistent slot
+        buffer, whose rows beyond the batch the kernel fills with the padding
+        id; only a batch the step is about to run may overwrite that buffer.
+        """
         if self.tree_shape is None or input_batch.kv_cache_positions is None:
             return super().prepare_attn(input_batch)
 
@@ -1718,6 +2088,7 @@ class NPUModelRunner(GPUModelRunner):
             input_batch.query_start_loc,
             input_batch.kv_cache_positions,
             num_tokens_padded=input_batch.num_tokens_after_padding,
+            out=slot_out,
         )
         return block_tables, slot_mappings
 

@@ -124,6 +124,7 @@ from vllm_ascend.worker.utils import (
     get_single_raw_mla_backing,
     make_page_strided_cache_view,
 )
+from vllm_ascend.worker.v2.spec_decode.tree.admitted_prerun import speculative_checkpoint
 
 if TYPE_CHECKING:
     from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
@@ -509,6 +510,9 @@ def build_attn_metadata(
         # Resident/hot storage groups have no Attention metadata consumer.
         if not attn_groups[i]:
             continue
+        # Lets a preparation that runs ahead of the admitted width stop
+        # early when the width turned out differently (no-op otherwise).
+        speculative_checkpoint()
         block_table = block_tables[i]
         if refresh_tree_group is not None and common_metadata_callback is None:
             cached = refresh_tree_group(i, block_table)

@@ -237,6 +237,26 @@ def update_cos_sin(positions):
     _sin_slice = _sin[:, :num_tokens]
 
 
+def reuse_cos_sin_prefix(num_tokens):
+    """Bind the RoPE tables to their first ``num_tokens`` rows as they are.
+
+    Only for a batch that is a row prefix of the one ``update_cos_sin`` last
+    ran on, read from the same positions buffer: rows ``[0, num_tokens)`` then
+    already hold the cos/sin of this batch. Returns whether the tables were
+    bound; ``False`` leaves them to ``update_cos_sin``.
+    """
+    global _cos_slice
+    global _sin_slice
+
+    if _cos_sin_cache is None or _cos is None or _sin is None:
+        return False
+    if _cos.shape[1] < num_tokens:
+        return False
+    _cos_slice = _cos[:, :num_tokens]
+    _sin_slice = _sin[:, :num_tokens]
+    return True
+
+
 def get_cos_and_sin_slice():
     return _cos_slice, _sin_slice
 

@@ -252,13 +252,30 @@ class AdmittedCountReadback:
         self.req_ids = tuple(req_ids)
         self.pending = True
 
+    def _collect(self) -> dict[str, int]:
+        self.pending = False
+        return dict(zip(self.req_ids, self.cpu[: len(self.req_ids)].tolist(), strict=True))
+
     def take(self) -> dict[str, int] | None:
-        """Admitted count per request id of the last recorded batch, or ``None``."""
+        """Admitted count per request id of the last recorded batch, or ``None``.
+
+        Blocks until the copy has landed.
+        """
         if not self.pending:
             return None
         self.event.synchronize()
-        self.pending = False
-        return dict(zip(self.req_ids, self.cpu[: len(self.req_ids)].tolist(), strict=True))
+        return self._collect()
+
+    def poll(self) -> dict[str, int] | None:
+        """Like ``take`` but never blocks.
+
+        Returns the counts once the copy has landed (and clears the
+        pending state exactly like ``take``), ``None`` while it is still in
+        flight or when nothing is pending.
+        """
+        if not self.pending or not self.event.query():
+            return None
+        return self._collect()
 
 
 def _width_key(item: tuple[int | None, int]) -> tuple[bool, int]:

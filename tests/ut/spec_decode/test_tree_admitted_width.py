@@ -97,12 +97,20 @@ class _FakeEvent:
     def __init__(self):
         self.records = 0
         self.syncs = 0
+        self.queries = 0
+        self.done = False
 
     def record(self):
         self.records += 1
+        self.done = False
 
     def synchronize(self):
         self.syncs += 1
+        self.done = True
+
+    def query(self):
+        self.queries += 1
+        return self.done
 
 
 class _FakeCuda:
@@ -264,6 +272,38 @@ class TestAdmittedCountReadback(unittest.TestCase):
         self.assertEqual(readback.take(), {"a": 3, "b": 5})
         readback.record(torch.tensor([7], dtype=torch.int32), ["c"])
         self.assertEqual(readback.take(), {"c": 7})
+
+    def test_poll_without_record_is_none(self):
+        readback, *_ = make_readback()
+        self.assertIsNone(readback.poll())
+
+    def test_poll_does_not_block_and_leaves_the_batch_pending(self):
+        readback, cpu, copy_stream, event, main, num_nodes = make_readback(num_nodes=(3, 5))
+        readback.record(num_nodes, ["a", "b"])
+        self.assertIsNone(readback.poll())
+        self.assertIsNone(readback.poll())
+        self.assertEqual(event.queries, 2)
+        self.assertEqual(event.syncs, 0)
+        self.assertTrue(readback.pending)
+
+    def test_poll_returns_once_the_copy_landed_and_consumes_it(self):
+        readback, cpu, copy_stream, event, main, num_nodes = make_readback(num_nodes=(3, 5))
+        readback.record(num_nodes, ["a", "b"])
+        self.assertIsNone(readback.poll())
+        event.done = True  # the copy landed
+        self.assertEqual(readback.poll(), {"a": 3, "b": 5})
+        self.assertEqual(event.syncs, 0)
+        self.assertFalse(readback.pending)
+        self.assertIsNone(readback.poll())
+        self.assertIsNone(readback.take())
+
+    def test_take_after_in_flight_poll_still_returns_the_batch(self):
+        readback, cpu, copy_stream, event, main, num_nodes = make_readback(num_nodes=(3, 5))
+        readback.record(num_nodes, ["a", "b"])
+        self.assertIsNone(readback.poll())
+        self.assertEqual(readback.take(), {"a": 3, "b": 5})
+        self.assertEqual(event.syncs, 1)
+        self.assertFalse(readback.pending)
 
 
 class TestAdmittedWidthStats(unittest.TestCase):

@@ -30,6 +30,7 @@ from vllm.v1.worker.utils import AttentionGroup
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 from vllm_ascend.worker.v2.model_states.mamba_hybrid import AscendMambaHybridModelState
+from vllm_ascend.worker.v2.spec_decode.tree.admitted_prerun import speculative_checkpoint
 
 if TYPE_CHECKING:
     from vllm_ascend.ops.gdn_attn_builder import AscendGDNHostMetadataBuilder
@@ -337,6 +338,10 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
                     return builder.try_refresh_tree_group(block_table, row_seq_lens, tree, num_accepted_tokens)
                 return None
 
+        # Between the shared tree tables and the group loop: lets a
+        # preparation that runs ahead of the admitted width stop early when
+        # the width turned out differently (no-op otherwise).
+        speculative_checkpoint()
         metadata = build_attn_metadata(
             refresh_tree_group=refresh_group,
             attn_groups=attn_groups,

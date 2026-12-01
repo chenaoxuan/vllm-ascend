@@ -72,7 +72,9 @@ class SharedGDNTreeMetadata:
         if (
             use_fused_topology
             and device.type == "npu"
-            and slots <= 64
+            # 65-slot trees (the 64-candidate budget) and 129-slot trees take the fused kernel too: the
+            # parity suite covers 17/33/65/129 slots bitwise.
+            and slots <= 128
             and 2 <= conv_width <= 5
             and prev_path_node_ids.shape[1] >= slots - 1
             and all(

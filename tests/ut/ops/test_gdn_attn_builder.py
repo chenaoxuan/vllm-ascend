@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -2220,7 +2220,7 @@ def test_full_tree_metadata_requires_matching_gear_width():
     assert not reusable(1, 1, torch.tensor([0], dtype=torch.int32))
 
 
-def test_gear_width_change_rebuilds_full_tree_metadata_and_same_width_refreshes():
+def test_gear_width_change_rebinds_cached_full_tree_metadata_and_same_width_refreshes():
     builder = _make_gear_builder()
     accepted = torch.tensor([3], dtype=torch.int32)
 
@@ -2240,37 +2240,96 @@ def test_gear_width_change_rebuilds_full_tree_metadata_and_same_width_refreshes(
         spec = metadata.spec_decode_metadata
         assert spec.conv_window_rows.shape == (_GEAR_SLOTS, 3)
         assert spec.verify_plan is not None
+        # All three length buffers describe the step's gear.
         assert spec.verify_plan.actual_seq_lengths.tolist() == [0, width]
+        assert spec.spec_causal_conv1d.query_start_loc.tolist() == [0, width]
+        assert spec.actual_seq_lengths.tolist() == [0, width]
         return metadata, spec
 
     first, first_spec = build(17, 17, 16)
     assert builder._full_tree_width == 17
+    assert builder.full_tree_width_rebinds == 0
     # Same request, same width: the cached descriptor is refreshed in place.
     refreshed, refreshed_spec = build(17, 17, 20)
     assert refreshed is first
     assert refreshed_spec.verify_plan is first_spec.verify_plan
     assert builder._full_tree_width == 17
+    assert builder.full_tree_width_rebinds == 0
 
-    # Another gear: the plan's per-row lengths change, so rebuild once. The plan
-    # itself is the builder's stable (rows, slots) buffer, rewritten in place.
+    # Another gear: no warm descriptor for that width yet, so build once. The
+    # plan itself is the builder's stable (rows, slots) buffer, rewritten in place.
     rebuilt, rebuilt_spec = build(33, 33, 30)
     assert rebuilt is not first
-    assert rebuilt_spec.verify_plan.actual_seq_lengths.tolist() == [0, 33]
+    assert rebuilt_spec.verify_plan is first_spec.verify_plan
     assert builder._full_tree_width == 33
+    assert builder.full_tree_width_rebinds == 0
 
-    # Back to the narrow gear: rebuild, then refresh again.
-    back, _ = build(17, 17, 16)
-    assert back is not rebuilt
+    # Back to the narrow gear: its descriptor is still warm, so only the
+    # per-row lengths of the shared buffers are rewritten.
+    back, back_spec = build(17, 17, 16)
+    assert back is first
+    assert builder._full_tree_width == 17
+    assert builder.full_tree_width_rebinds == 1
+    assert back_spec.verify_plan.actual_seq_lengths.tolist() == [0, 17]
+
+    # And out again: the wide descriptor is still warm as well.
+    again, _ = build(33, 33, 30)
+    assert again is rebuilt
+    assert builder.full_tree_width_rebinds == 2
+
+    # The group refresh follows the step's width.
+    narrow = _gear_common(17)
+    wide = _gear_common(33)
+    assert builder.try_refresh_tree_group(narrow.block_table_tensor, narrow.seq_lens, _make_shared_tree(17), accepted) is first
+    assert builder.full_tree_width_rebinds == 3
+    assert builder.try_refresh_tree_group(wide.block_table_tensor, wide.seq_lens, _make_shared_tree(33), accepted) is rebuilt
+    assert builder.full_tree_width_rebinds == 4
+    # Not warm for another request.
+    other = replace(_make_shared_tree(17), request_id="req-other")
+    assert builder.try_refresh_tree_group(narrow.block_table_tensor, narrow.seq_lens, other, accepted) is None
+    assert builder.full_tree_width_rebinds == 4
+
+    # Binding another layout drops every warm descriptor.
+    builder.select_full_tree_inputs(False, {})
+    assert not builder._full_tree_by_width
+    builder.select_full_tree_inputs(True, {})
+    fresh, _ = build(17, 17, 16)
+    assert fresh is not first
+    assert builder.full_tree_width_rebinds == 4
+
+
+def test_gear_width_rebind_matches_a_from_scratch_build(monkeypatch):
+    monkeypatch.setenv("DV_VERIFY_WIDTH_CACHE", "1")
+    builder = _make_gear_builder()
+    accepted = torch.tensor([3], dtype=torch.int32)
+
+    def build(width, num_nodes, pages=10):
+        common = _gear_common(width)
+        common.block_table_tensor = torch.arange(pages, pages + _GEAR_SLOTS, dtype=torch.int32).view(1, _GEAR_SLOTS)
+        return builder.build(
+            0,
+            common,
+            num_accepted_tokens=accepted,
+            num_decode_draft_tokens_cpu=torch.tensor([width - 1], dtype=torch.int32),
+            num_actual_reqs=1,
+            shared_gdn_tree=_make_shared_tree(width, num_nodes=num_nodes),
+        )
+
+    build(17, 16)
+    build(33, 30)
+    back = build(17, 20, pages=40)
+    assert builder.full_tree_width_rebinds == 1
+    assert builder.full_tree_width_verify_checks == 1
+    assert builder.full_tree_width_verify_mismatches == 0
+    # The rebound descriptor is the one built first, now carrying this step's pages.
+    assert back.spec_state_indices_tensor.tolist() == [list(range(40, 40 + _GEAR_SLOTS))]
     assert back.spec_decode_metadata.verify_plan.actual_seq_lengths.tolist() == [0, 17]
-    assert builder.try_refresh_tree_group(
-        _gear_common(17).block_table_tensor,
-        _gear_common(17).seq_lens,
-        _make_shared_tree(17, num_nodes=12),
-        accepted,
-    ) is back
-    assert builder.try_refresh_tree_group(
-        _gear_common(17).block_table_tensor,
-        _gear_common(17).seq_lens,
-        _make_shared_tree(33, num_nodes=12),
-        accepted,
-    ) is None
+    # Per-token parent state pages follow this step's tree, not the state row.
+    assert back.spec_decode_metadata.init_state_indices.shape == (1, _GEAR_SLOTS)
+
+    # A same-width refresh does not rebind, so there is nothing to verify.
+    same = build(17, 16, pages=40)
+    assert same is back
+    assert builder.full_tree_width_verify_checks == 1
+
+

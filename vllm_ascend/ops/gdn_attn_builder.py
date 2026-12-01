@@ -13,7 +13,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from dataclasses import dataclass, replace
+import logging
+import os
+from dataclasses import dataclass, is_dataclass, replace
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -60,6 +62,9 @@ _GDN_GRAPH_DUMMY_ACCEPTED_TOKEN_COUNT = 1
 
 # Per-step shared spec-split bookkeeping; see _get_shared_spec_setup.
 _SHARED_SPEC_SETUP: tuple | None = None
+# ``DV_VERIFY_WIDTH_CACHE=1`` rebuilds a rebound gear descriptor from scratch and compares.
+_WIDTH_CACHE_VERIFY_ENV = "DV_VERIFY_WIDTH_CACHE"
+logger = logging.getLogger(__name__)
 
 
 def _get_shared_spec_setup(
@@ -280,6 +285,17 @@ class GDNSpecDecodeMetadata:
     conv_prefix_src: torch.Tensor | None = None
     # Draft-tree only: indexed verification over fixed-width token rows.
     verify_plan: "TreeVerifyPlan | None" = None
+
+
+def _tensor_fields(obj: object, prefix: str = "") -> dict[str, torch.Tensor]:
+    """Clone every tensor of a metadata object and of its nested dataclasses."""
+    fields: dict[str, torch.Tensor] = {}
+    for name, value in getattr(obj, "__dict__", {}).items():
+        if isinstance(value, torch.Tensor):
+            fields[prefix + name] = value.detach().clone()
+        elif is_dataclass(value) and not isinstance(value, type):
+            fields.update(_tensor_fields(value, prefix + name + "."))
+    return fields
 
 
 def _build_actual_seq_lengths(
@@ -1718,10 +1734,18 @@ class AscendGDNHostMetadataBuilder(AscendGDNAttentionMetadataBuilder):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         self._full_tree_metadata: GDNAttentionMetadata | None = None
         self._full_tree_request_id: str | tuple[str, ...] | None = None
-        # Graph width the cached full-tree metadata was built for. The plan's
-        # per-row lengths live in a shared buffer, so a gear change has to
-        # rebuild once even for the same request.
+        # Graph width the shared buffers currently carry (the last descriptor
+        # taken). The plan's per-row lengths live in a shared buffer, so a
+        # gear change rewrites them before another warm descriptor is used.
         self._full_tree_width: int | None = None
+        # Warm descriptors by graph width. Only the per-row lengths of the
+        # shared buffers carry the width itself, so a gear change that finds
+        # its width here rebinds those buffers instead of a from-scratch build.
+        self._full_tree_by_width: dict[int, tuple[GDNAttentionMetadata, str | tuple[str, ...] | None]] = {}
+        self._full_tree_length_rows: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
+        self.full_tree_width_rebinds = 0
+        self.full_tree_width_verify_checks = 0
+        self.full_tree_width_verify_mismatches = 0
         self._using_full_tree_inputs = False
         self._tree_input_layouts = None
         self._conv_layer_name = layer_names[0] if layer_names else None
@@ -2004,6 +2028,54 @@ class AscendGDNHostMetadataBuilder(AscendGDNAttentionMetadataBuilder):
         self._spec_verify_plan_views = None
         self._full_tree_metadata = None
         self._full_tree_width = None
+        self._full_tree_by_width.clear()
+
+    def _rebind_full_tree_width(self, tree: "SharedGDNTreeMetadata") -> None:
+        """Rewrite the per-row lengths of the shared buffers for ``tree.width``.
+
+        A gear graph reads the first ``width`` cells of the full-capacity
+        tables, so a warm descriptor built for another width keeps every
+        other field. Only three buffers carry the width itself:
+        ``spec_query_start_loc``, ``spec_actual_seq_lengths`` and the verify
+        plan's ``actual_seq_lengths``, all ``[0] + [width] * rows``.
+        """
+        key = (tree.width, tree.rows)
+        lengths = self._full_tree_length_rows.get(key)
+        if lengths is None:
+            device = self.spec_query_start_loc.device
+            starts = torch.arange(tree.rows + 1, dtype=torch.int32, device=device) * tree.width
+            lens = torch.full((tree.rows + 1,), tree.width, dtype=torch.int32, device=device)
+            lens[0] = 0
+            lengths = (starts, lens)
+            self._full_tree_length_rows[key] = lengths
+        starts, lens = lengths
+        rows = tree.rows
+        self.spec_query_start_loc[: rows + 1].copy_(starts)
+        if self.spec_actual_seq_lengths is not None:
+            self.spec_actual_seq_lengths[: rows + 1].copy_(lens)
+        if self.spec_verify_plan_buffers is not None:
+            self.spec_verify_plan_buffers.actual_seq_lengths[: rows + 1].copy_(lens)
+        self.full_tree_width_rebinds += 1
+
+    def _cached_full_tree(self, tree: "SharedGDNTreeMetadata") -> GDNAttentionMetadata | None:
+        """The warm descriptor of ``tree``'s width, with the buffers rebound."""
+        entry = self._full_tree_by_width.get(tree.width)
+        if (
+            entry is None
+            or not self._using_full_tree_inputs
+            or entry[1] != tree.request_id
+            or self.spec_tree_slots != tree.slots
+            or self.spec_conv_width != tree.conv_width
+        ):
+            return None
+        metadata = entry[0]
+        if self._full_tree_metadata is None or self._full_tree_width != tree.width:
+            # The shared buffers still carry the previous gear's lengths.
+            self._rebind_full_tree_width(tree)
+        self._full_tree_metadata = metadata
+        self._full_tree_request_id = tree.request_id
+        self._full_tree_width = tree.width
+        return metadata
 
     def try_refresh_tree_group(
         self,
@@ -2013,18 +2085,67 @@ class AscendGDNHostMetadataBuilder(AscendGDNAttentionMetadataBuilder):
         accepted: torch.Tensor,
     ) -> GDNAttentionMetadata | None:
         """Refresh this group's warm descriptor for a prevalidated full row."""
-        if (
-            self._full_tree_metadata is None
-            or not self._using_full_tree_inputs
-            or self._full_tree_request_id != tree.request_id
-            or self._full_tree_width != tree.width
-            or self.spec_tree_slots != tree.slots
-            or self.spec_conv_width != tree.conv_width
-            or block_table.shape[0] != 1
-            or seq_lens.shape[0] != 1
-        ):
+        if block_table.shape[0] != 1 or seq_lens.shape[0] != 1:
             return None
-        return self._refresh_full_tree_metadata(self._full_tree_metadata, block_table, seq_lens, tree, accepted)
+        metadata = self._cached_full_tree(tree)
+        if metadata is None:
+            return None
+        return self._refresh_full_tree_metadata(metadata, block_table, seq_lens, tree, accepted)
+
+    def _verify_full_tree_rebind(
+        self,
+        refreshed: GDNAttentionMetadata,
+        previous_width: int | None,
+        common_attn_metadata: CommonAttentionMetadata,
+        num_accepted_tokens: torch.Tensor | None,
+        num_decode_draft_tokens_cpu: torch.Tensor | None,
+        num_actual_reqs: int | None,
+        fast_build: bool,
+        tree: "SharedGDNTreeMetadata",
+    ) -> None:
+        """Rebuild the descriptor from scratch and compare every tensor with the rebound one."""
+        expected = super().build(
+            0,
+            common_attn_metadata,
+            num_accepted_tokens=num_accepted_tokens,
+            num_decode_draft_tokens_cpu=num_decode_draft_tokens_cpu,
+            fast_build=fast_build,
+            num_actual_reqs=num_actual_reqs,
+            shared_gdn_tree=tree,
+        )
+        want = _tensor_fields(expected)
+        # Put the three length buffers back at the previous gear, then let
+        # the rebind and the refresh alone rebuild the descriptor under test.
+        stale = self._full_tree_length_rows.get((previous_width or 0, tree.rows))
+        if stale is None:
+            device = self.spec_query_start_loc.device
+            stale = (
+                torch.zeros(tree.rows + 1, dtype=torch.int32, device=device),
+                torch.zeros(tree.rows + 1, dtype=torch.int32, device=device),
+            )
+        self.spec_query_start_loc[: tree.rows + 1].copy_(stale[0])
+        if self.spec_actual_seq_lengths is not None:
+            self.spec_actual_seq_lengths[: tree.rows + 1].copy_(stale[1])
+        if self.spec_verify_plan_buffers is not None:
+            self.spec_verify_plan_buffers.actual_seq_lengths[: tree.rows + 1].copy_(stale[1])
+        count = self.full_tree_width_rebinds
+        self._rebind_full_tree_width(tree)
+        # The verification's own rebind is not a production one.
+        self.full_tree_width_rebinds = count
+        again = self._refresh_full_tree_metadata(
+            refreshed,
+            common_attn_metadata.block_table_tensor,
+            common_attn_metadata.seq_lens,
+            tree,
+            num_accepted_tokens,
+        )
+        got = _tensor_fields(again)
+        self.full_tree_width_verify_checks += 1
+        bad = [name for name, tensor in want.items() if name not in got or not torch.equal(tensor, got[name])]
+        bad += [name for name in got if name not in want]
+        if bad:
+            self.full_tree_width_verify_mismatches += 1
+            logger.warning("GDN full-tree width rebind differs from a from-scratch build: %s", ",".join(bad))
 
     def _refresh_full_tree_metadata(
         self,
@@ -2093,19 +2214,34 @@ class AscendGDNHostMetadataBuilder(AscendGDNAttentionMetadataBuilder):
         # Worker dispatch enqueues the previous target, tree publication and
         # these dynamic writes in order on the same compute stream, including
         # when the scheduler has already queued the next 33-slot descriptor.
-        if (
-            complete
-            and self._full_tree_metadata is not None
-            and self._full_tree_request_id == shared_gdn_tree.request_id
-            and self._full_tree_width == shared_gdn_tree.width
-        ):
-            return self._refresh_full_tree_metadata(
-                self._full_tree_metadata,
-                common_attn_metadata.block_table_tensor,
-                common_attn_metadata.seq_lens,
-                shared_gdn_tree,
-                num_accepted_tokens,
-            )
+        if complete:
+            rebinds = self.full_tree_width_rebinds
+            previous_width = self._full_tree_width
+            cached = self._cached_full_tree(shared_gdn_tree)
+            if cached is not None:
+                refreshed = self._refresh_full_tree_metadata(
+                    cached,
+                    common_attn_metadata.block_table_tensor,
+                    common_attn_metadata.seq_lens,
+                    shared_gdn_tree,
+                    num_accepted_tokens,
+                )
+                if self.full_tree_width_rebinds != rebinds and os.environ.get(_WIDTH_CACHE_VERIFY_ENV, "0") == "1":
+                    self._verify_full_tree_rebind(
+                        refreshed,
+                        previous_width,
+                        common_attn_metadata,
+                        num_accepted_tokens,
+                        num_decode_draft_tokens_cpu,
+                        num_actual_reqs,
+                        fast_build,
+                        shared_gdn_tree,
+                    )
+                return refreshed
+        if not complete:
+            # Prefill, plain decode and capture steps rewrite or clear the
+            # shared buffers with no gear width to rebind from.
+            self._full_tree_by_width.clear()
         if self._full_tree_metadata is not None:
             # Other graph shapes or gear widths can overwrite the stable Tree
             # buffers, including the plan's per-row lengths.
@@ -2142,6 +2278,7 @@ class AscendGDNHostMetadataBuilder(AscendGDNAttentionMetadataBuilder):
                 self._full_tree_metadata = metadata
                 self._full_tree_request_id = shared_gdn_tree.request_id
                 self._full_tree_width = shared_gdn_tree.width
+                self._full_tree_by_width[shared_gdn_tree.width] = (metadata, shared_gdn_tree.request_id)
         return metadata
 
     def _finalize_metadata(self, metadata: GDNAttentionMetadata, fused: bool = False) -> GDNAttentionMetadata:

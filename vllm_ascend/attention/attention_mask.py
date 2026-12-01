@@ -17,9 +17,9 @@ import torch
 from vllm_ascend.attention.tree_spec import (
     align_up,
     dummy_tree_visibility,
-    is_tree_verification_capture_shape,
     need_dummy_tree_visibility_for_capture,
     seq_lens_are_tree_query,
+    tree_batch_width,
     tree_mask_query_capacity,
 )
 from vllm_ascend.platform import ModelConfig
@@ -121,18 +121,24 @@ class AttentionMaskBuilder:
             return None
 
         if num_decode > 0:
-            tree_shaped = num_tokens > 0 and is_tree_verification_capture_shape(num_tokens, num_decode)
+            # Every request runs the same captured tree width (the full
+            # 1+budget, or a gear of a tau-pruned tree); the layout storage
+            # stays full width, so only the admitted slot prefix is viewed.
+            width = tree_batch_width(num_tokens, num_decode)
+            tree_shaped = width is not None
             if tree_visibility is None and (
                 tree_shaped
                 if for_capture
                 else (need_dummy_tree_visibility_for_capture() and seq_lens_are_tree_query(seq_lens, num_decode))
             ):
-                tree_visibility = dummy_tree_visibility(num_decode, self.device)
+                tree_visibility = dummy_tree_visibility(num_decode, self.device, budget=width - 1)
             if tree_visibility is not None:
-                # Dummy FULL gears that are not k × (1+budget) must keep the
-                # 2D splitfuse mask. TND + sparse 3 rejects a 4D tree mask.
+                # Dummy FULL graphs that are not k x width must keep the 2D
+                # splitfuse mask. TND + sparse 3 rejects a 4D tree mask.
                 if for_capture and not tree_shaped:
                     return self.get_splitfuse_attn_mask()
+                if tree_shaped and tree_visibility.shape[-1] > width - 1:
+                    tree_visibility = tree_visibility[:, : width - 1, : width - 1]
                 return self.get_tree_attention_mask(
                     tree_visibility,
                     seq_lens,
@@ -155,11 +161,12 @@ class AttentionMaskBuilder:
         for_capture: bool,
         common_attn_metadata,
     ) -> torch.Tensor:
-        max_nodes = tree_visibility.shape[-1]
-        query_len = 1 + max_nodes
+        # Rows this batch verifies (root + viewed slots). The storage keeps
+        # the configured capacity so every gear graph shares it; the view and
+        # the committed-prefix offset use the real width of the batch.
+        query_len = 1 + tree_visibility.shape[-1]
         max_caps = self._tree_spec_caps or _tree_spec_mask_caps()
-        if max_caps is not None:
-            query_len = max(query_len, max_caps[1])
+        store_q = query_len if max_caps is None else max(query_len, max_caps[1])
         num_tree_mask_reqs = min(num_decode, tree_visibility.shape[0], seq_lens.shape[0])
         # seq_lens is host metadata (CPU). Caps already cover max_model_len.
         if max_caps is not None:
@@ -171,8 +178,8 @@ class AttentionMaskBuilder:
         # Allocate to the configured capture caps so updates can fill the same
         # storage before replay, including rows beyond the actual batch.
         mask = self._tree_attn_mask
-        if mask is None or alloc_b > mask.shape[0] or query_len > mask.shape[2] or alloc_kv > mask.shape[3]:
-            mask = torch.empty(alloc_b, 1, query_len, alloc_kv, dtype=torch.bool, device=self.device)
+        if mask is None or alloc_b > mask.shape[0] or store_q > mask.shape[2] or alloc_kv > mask.shape[3]:
+            mask = torch.empty(alloc_b, 1, store_q, alloc_kv, dtype=torch.bool, device=self.device)
             self._tree_attn_mask = mask
             self._tree_mask_cache_key = None
         attn_mask = mask[:num_decode, :, :query_len]

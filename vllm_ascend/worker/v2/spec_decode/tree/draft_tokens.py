@@ -9,6 +9,8 @@ from typing import TYPE_CHECKING
 import torch
 from vllm.v1.worker.gpu.spec_decode.utils import DraftTokensHandler
 
+from vllm_ascend.worker.v2.spec_decode.tree.admitted_width import AdmittedCountReadback
+
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.input_batch import InputBatch
 
@@ -16,11 +18,27 @@ if TYPE_CHECKING:
 
 
 class TreeDraftTokensHandler(DraftTokensHandler):
-    """Publish the full tree budget from device request state."""
+    """Publish the full tree budget from device request state.
 
-    def __init__(self, device: torch.device, req_states: AscendRequestState) -> None:
+    With ``tree_spec_config.tau`` the tree sealed by ``set_draft_tokens`` is
+    the pruned one, so its ``num_nodes`` is the admitted count the next step
+    verifies. ``admitted`` copies that count to the host asynchronously here;
+    the model runner resolves it at its next ``execute_model`` entry.
+    """
+
+    def __init__(
+        self,
+        device: torch.device,
+        req_states: AscendRequestState,
+        *,
+        speculator=None,
+    ) -> None:
         super().__init__(device)
         self.req_states = req_states
+        self.speculator = speculator
+        self.admitted: AdmittedCountReadback | None = None
+        if speculator is not None and getattr(speculator, "tau", 0.0) > 0:
+            self.admitted = AdmittedCountReadback(speculator.max_num_reqs, self.copy_stream)
 
     def set_draft_tokens(self, input_batch: InputBatch, draft_tokens: torch.Tensor) -> None:
         if draft_tokens.shape[1] == 0:
@@ -32,3 +50,7 @@ class TreeDraftTokensHandler(DraftTokensHandler):
         # is already in request state, where storage retains its B-column width.
         tokens = self.req_states.draft_tokens[input_batch.idx_mapping]
         super().set_draft_tokens(input_batch, tokens)
+        if self.admitted is not None:
+            # ``self.speculator.tree`` is the tree proposed by this step's
+            # propose(), already pruned; its rows follow ``input_batch``.
+            self.admitted.record(self.speculator.tree.num_nodes, input_batch.req_ids)

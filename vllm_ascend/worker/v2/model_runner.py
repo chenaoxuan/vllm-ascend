@@ -137,6 +137,11 @@ from vllm_ascend.worker.v2.kvpp import KVPPRuntime
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
 from vllm_ascend.worker.v2.pp_transport import resolve_spec_pp_support
 from vllm_ascend.worker.v2.spec_decode import init_speculator
+from vllm_ascend.worker.v2.spec_decode.tree.admitted_width import (
+    AdmittedWidthStats,
+    narrow_scheduler_output,
+    resolve_narrowed_width,
+)
 from vllm_ascend.worker.v2.spec_decode.tree.draft_tokens import TreeDraftTokensHandler
 from vllm_ascend.worker.v2.spec_decode.tree.shape import TreeShape
 from vllm_ascend.worker.v2.spec_decode.tree.speculator import AscendDFlash2TreeSpeculator
@@ -293,7 +298,8 @@ class NPUModelRunner(GPUModelRunner):
             # the K-wide draft-generation contract, while its scheduler adapter
             # consumes the handler's S-wide placeholder publication.
             with torch_cuda_wrapper():
-                self.draft_tokens_handler = TreeDraftTokensHandler(self.device, self.req_states)
+                self.draft_tokens_handler = TreeDraftTokensHandler(self.device, self.req_states, speculator=self.speculator)
+            self._admitted_stats = AdmittedWidthStats()
         # AscendInputBuffers has extra `seq_lens_cpu` attribute.
         # so reinitialize input_buffers here.
         self.input_buffers: AscendInputBuffers = AscendInputBuffers(
@@ -803,6 +809,9 @@ class NPUModelRunner(GPUModelRunner):
             assert kv_connector_metadata is not None
             get_kv_transfer_group().handle_preemptions(kv_connector_metadata)
 
+        if not dummy_run and self.tree_shape is not None:
+            scheduler_output = self._narrow_to_admitted_width(scheduler_output)
+
         dump_forward = dummy_run or scheduler_output.total_num_scheduled_tokens > 0
         # Eager PrecisionDebugger is started only for real scheduler steps.
         # Graph dumping is already active from load_model(), so dummy forwards
@@ -865,6 +874,36 @@ class NPUModelRunner(GPUModelRunner):
                 self._finalize_dump_data()
 
         return output
+
+    def _narrow_to_admitted_width(self, scheduler_output: SchedulerOutput) -> SchedulerOutput:
+        """Verify the admitted tree of this batch instead of the full budget.
+
+        ``draft_tokens_handler.admitted`` holds the admitted count ``k`` of every
+        request proposed last step, copied to the host asynchronously. The batch
+        verifies with the widest captured gear (``cudagraph_manager.admitted_gears``)
+        any request needs; the scheduler still scheduled ``1 + budget`` rows per
+        request, so KV accounting is unchanged. Without gears this only records
+        the histogram of ``k``, which decides whether gears are worth capturing.
+        """
+        readback = getattr(self.draft_tokens_handler, "admitted", None)
+        if readback is None:
+            return scheduler_output
+        admitted = readback.take()
+        if admitted is None:
+            return scheduler_output
+        budget = self.tree_shape.draft_node_budget
+        width = resolve_narrowed_width(
+            scheduler_output,
+            admitted,
+            budget=budget,
+            gears=getattr(self.cudagraph_manager, "admitted_gears", ()),
+        )
+        self._admitted_stats.record(admitted, width)
+        if self._admitted_stats.steps % 50 == 0:
+            logger.info("tau admitted nodes: %s", self._admitted_stats.summary())
+        if width is None:
+            return scheduler_output
+        return narrow_scheduler_output(scheduler_output, width, budget=budget)
 
     def _maybe_send_draft_kv(self, scheduler_output: SchedulerOutput) -> None:
         """Write draft KV on P, then let D pull the exact allocated cache pages."""

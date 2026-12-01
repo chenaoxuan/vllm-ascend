@@ -1458,11 +1458,12 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                     if (
                         self.spec_tree_slots != shared_gdn_tree.slots
                         or self.spec_conv_width != shared_gdn_tree.conv_width
+                        or not 1 <= shared_gdn_tree.width <= shared_gdn_tree.slots
                         or graph_request_count != shared_gdn_tree.rows
                         or num_spec_decodes != shared_gdn_tree.rows
                         or num_prefills != 0
                         or num_decodes != 0
-                        or not (spec_row_widths.numpy() == shared_gdn_tree.slots).all()
+                        or not (spec_row_widths.numpy() == shared_gdn_tree.width).all()
                     ):
                         raise ValueError("shared GDN tree metadata requires complete speculative tree rows")
                     spec_init_state_indices = shared_gdn_tree.bind_init_state_indices(spec_state_indices_tensor)
@@ -1717,6 +1718,10 @@ class AscendGDNHostMetadataBuilder(AscendGDNAttentionMetadataBuilder):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         self._full_tree_metadata: GDNAttentionMetadata | None = None
         self._full_tree_request_id: str | tuple[str, ...] | None = None
+        # Graph width the cached full-tree metadata was built for. The plan's
+        # per-row lengths live in a shared buffer, so a gear change has to
+        # rebuild once even for the same request.
+        self._full_tree_width: int | None = None
         self._using_full_tree_inputs = False
         self._tree_input_layouts = None
         self._conv_layer_name = layer_names[0] if layer_names else None
@@ -1945,16 +1950,17 @@ class AscendGDNHostMetadataBuilder(AscendGDNAttentionMetadataBuilder):
             and getattr(common, "pcp_context", None) is None
             and self.spec_tree_slots == tree.slots
             and self.spec_conv_width == tree.conv_width
+            and 1 < tree.width <= tree.slots
             and num_actual_reqs == common.num_reqs == tree.rows
-            and common.num_actual_tokens == tree.rows * tree.slots
-            and common.max_query_len == tree.slots
+            and common.num_actual_tokens == tree.rows * tree.width
+            and common.max_query_len == tree.width
             and common.query_start_loc_cpu.shape == (tree.rows + 1,)
             and common.query_start_loc_cpu.numpy()[0] == 0
-            and (np.diff(common.query_start_loc_cpu.numpy()) == tree.slots).all()
+            and (np.diff(common.query_start_loc_cpu.numpy()) == tree.width).all()
             and draft_widths_cpu is not None
             and draft_widths_cpu.device.type == "cpu"
             and draft_widths_cpu.shape == (tree.rows,)
-            and (draft_widths_cpu.numpy() == tree.slots - 1).all()
+            and (draft_widths_cpu.numpy() == tree.width - 1).all()
             and num_accepted_tokens is not None
             and num_accepted_tokens.shape == (tree.rows,)
             and common.block_table_tensor.shape[0] == common.seq_lens.shape[0] == tree.rows
@@ -1997,6 +2003,7 @@ class AscendGDNHostMetadataBuilder(AscendGDNAttentionMetadataBuilder):
         self._using_full_tree_inputs = active
         self._spec_verify_plan_views = None
         self._full_tree_metadata = None
+        self._full_tree_width = None
 
     def try_refresh_tree_group(
         self,
@@ -2010,6 +2017,7 @@ class AscendGDNHostMetadataBuilder(AscendGDNAttentionMetadataBuilder):
             self._full_tree_metadata is None
             or not self._using_full_tree_inputs
             or self._full_tree_request_id != tree.request_id
+            or self._full_tree_width != tree.width
             or self.spec_tree_slots != tree.slots
             or self.spec_conv_width != tree.conv_width
             or block_table.shape[0] != 1
@@ -2089,6 +2097,7 @@ class AscendGDNHostMetadataBuilder(AscendGDNAttentionMetadataBuilder):
             complete
             and self._full_tree_metadata is not None
             and self._full_tree_request_id == shared_gdn_tree.request_id
+            and self._full_tree_width == shared_gdn_tree.width
         ):
             return self._refresh_full_tree_metadata(
                 self._full_tree_metadata,
@@ -2098,8 +2107,10 @@ class AscendGDNHostMetadataBuilder(AscendGDNAttentionMetadataBuilder):
                 num_accepted_tokens,
             )
         if self._full_tree_metadata is not None:
-            # Other graph shapes can overwrite the stable Tree buffers.
+            # Other graph shapes or gear widths can overwrite the stable Tree
+            # buffers, including the plan's per-row lengths.
             self._full_tree_metadata = None
+            self._full_tree_width = None
         metadata = super().build(
             common_prefix_len,
             common_attn_metadata,
@@ -2130,6 +2141,7 @@ class AscendGDNHostMetadataBuilder(AscendGDNAttentionMetadataBuilder):
             ):
                 self._full_tree_metadata = metadata
                 self._full_tree_request_id = shared_gdn_tree.request_id
+                self._full_tree_width = shared_gdn_tree.width
         return metadata
 
     def _finalize_metadata(self, metadata: GDNAttentionMetadata, fused: bool = False) -> GDNAttentionMetadata:

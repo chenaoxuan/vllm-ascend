@@ -226,6 +226,15 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
             num_input_tokens = input_batch.num_tokens_after_padding
 
         tree_slots = self._tree_slots
+        # Uniform per-request row width of the graph this step runs. A tau gear
+        # narrows the rows below the tree capacity; the GDN topology tables keep
+        # the full capacity and the graph only reads the first ``width`` cells.
+        if cudagraph_mode == CUDAGraphMode.FULL and input_batch.num_reqs_after_padding > 0:
+            width = num_tokens // input_batch.num_reqs_after_padding
+        elif input_batch.num_reqs > 0:
+            width = num_tokens // input_batch.num_reqs
+        else:
+            width = tree_slots
         refresh_builders = None
         if (
             self.vllm_config.parallel_config.pipeline_parallel_size == 1
@@ -235,8 +244,9 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
             full_row = (
                 (for_capture or cudagraph_mode == CUDAGraphMode.FULL)
                 and input_batch.num_reqs_after_padding == 1
-                and input_batch.num_tokens_after_padding == tree_slots
-                and (input_batch.num_reqs == 0 or (input_batch.num_reqs == 1 and input_batch.num_tokens == tree_slots))
+                and 1 < width <= tree_slots
+                and input_batch.num_tokens_after_padding == width
+                and (input_batch.num_reqs == 0 or (input_batch.num_reqs == 1 and input_batch.num_tokens == width))
             )
             refresh_builders = self._select_gdn_tree_graph_inputs(attn_groups, full_row, tree_slots)
         real_reqs = input_batch.num_reqs
@@ -258,7 +268,7 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
                 draft_counts[:real_reqs] = np.where(is_verify, drafts, -1)
                 if cudagraph_mode == CUDAGraphMode.FULL and num_reqs > real_reqs and is_verify.all():
                     padding_widths = np.diff(input_batch.query_start_loc_np[: num_reqs + 1])[real_reqs:]
-                    if np.all(padding_widths == tree_slots):
+                    if np.all(padding_widths == width):
                         draft_counts[real_reqs:] = padding_widths - 1
             num_decode_draft_tokens_cpu = torch.from_numpy(draft_counts)
 
@@ -287,18 +297,19 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
             and not input_batch.is_dummy
             and cudagraph_mode == CUDAGraphMode.FULL
             and input_batch.num_reqs == num_reqs > 0
+            and 1 < width <= tree_slots
             and (num_reqs == 1 or not self.vllm_config.scheduler_config.async_scheduling)
-            and input_batch.num_tokens == num_tokens == num_reqs * tree_slots
+            and input_batch.num_tokens == num_tokens == num_reqs * width
             and num_decode_draft_tokens_cpu is not None
-            and (num_decode_draft_tokens_cpu.numpy() == tree_slots - 1).all()
+            and (num_decode_draft_tokens_cpu.numpy() == width - 1).all()
             and not is_prefilling_np.any()
             and input_batch.query_start_loc_np.shape == (num_reqs + 1,)
             and input_batch.query_start_loc_np[0] == 0
-            and (np.diff(input_batch.query_start_loc_np) == tree_slots).all()
+            and (np.diff(input_batch.query_start_loc_np) == width).all()
         ):
             req_ids = input_batch.req_ids
             req_key = req_ids[0] if num_reqs == 1 else tuple(req_ids[:num_reqs])
-            self._prepare_shared_gdn_tree(model_specific_metadata, attn_groups, req_key)
+            self._prepare_shared_gdn_tree(model_specific_metadata, attn_groups, req_key, query_width=width)
         # Varlen graphs capture evenly split dummy rows (possibly one token
         # each), but must allow the descriptor's full K+1 replay query bound.
         max_query_len = getattr(input_batch, "max_query_len", None)
@@ -312,9 +323,9 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
             refresh_builders
             and tree is not None
             and tree.request_id is not None
-            and num_tokens == num_input_tokens == max_query_len == tree.slots
+            and num_tokens == num_input_tokens == max_query_len == tree.width
             and input_batch.query_start_loc_np.shape == (2,)
-            and tuple(input_batch.query_start_loc_np) == (0, tree.slots)
+            and tuple(input_batch.query_start_loc_np) == (0, tree.width)
             and num_accepted_tokens is not None
             and num_accepted_tokens.shape == (1,)
         ):
@@ -485,6 +496,8 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
         metadata: AscendTreeMambaHybridAttnMetadata,
         attn_groups,
         request_id: str | tuple[str, ...],
+        *,
+        query_width: int | None = None,
     ) -> None:
         """Create the shared draft-tree geometry before the layer loop.
 
@@ -541,4 +554,6 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
             request_id=request_id,
             use_fused_topology=not self.vllm_config.scheduler_config.async_scheduling,
             page_batch=page_batch,
+            # The tables keep the full capacity; the gear graph reads ``query_width`` rows.
+            query_width=query_width,
         )

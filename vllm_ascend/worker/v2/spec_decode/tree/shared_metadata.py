@@ -2,7 +2,6 @@
 """One verification step's logical GDN metadata, shared across cache groups."""
 
 from dataclasses import dataclass, field
-from functools import cached_property
 from typing import TYPE_CHECKING
 
 import torch
@@ -31,6 +30,10 @@ class SharedGDNTreeMetadata:
     conv_window_rows: torch.Tensor
     conv_prefix_src: torch.Tensor
     request_id: str | tuple[str, ...] | None = None
+    # Token rows the target graph of this step reads. The topology tables keep
+    # the full ``slots`` capacity (shared by every gear graph), while a gear
+    # graph narrower than ``slots`` only visits its first ``width`` cells.
+    query_width: int | None = None
     page_batch: "GDNTreePageBatch | None" = field(default=None, repr=False, compare=False)
     _written_graph_inputs: set[int] = field(default_factory=set, init=False, repr=False, compare=False)
 
@@ -48,6 +51,7 @@ class SharedGDNTreeMetadata:
         request_id: str | tuple[str, ...] | None = None,
         use_fused_topology: bool = False,
         page_batch: "GDNTreePageBatch | None" = None,
+        query_width: int | None = None,
     ) -> "SharedGDNTreeMetadata":
         if parents.ndim != 2 or not parents.shape[0] or not parents.shape[1]:
             raise ValueError("Shared GDN tree metadata requires rootless parents [rows, budget].")
@@ -62,6 +66,8 @@ class SharedGDNTreeMetadata:
             raise ValueError("The GDN convolution width must be positive.")
 
         slots = parents.shape[1] + 1
+        if query_width is not None and not 1 <= query_width <= slots:
+            raise ValueError(f"The tree query width {query_width} must be within [1, {slots}].")
         device = parents.device
         if (
             use_fused_topology
@@ -86,6 +92,7 @@ class SharedGDNTreeMetadata:
                 conv_window_rows,
                 conv_prefix_source_rows,
                 request_id=request_id,
+                query_width=query_width,
                 page_batch=page_batch,
             )
         chain_parents = torch.arange(slots - 1, device=device, dtype=torch.long)
@@ -97,6 +104,7 @@ class SharedGDNTreeMetadata:
             page_batch=page_batch,
             conv_width=conv_width,
             request_id=request_id,
+            query_width=query_width,
             init_state_columns=init_state_columns,
             conv_window_rows=compute_tree_conv_rows(
                 parents,
@@ -112,6 +120,11 @@ class SharedGDNTreeMetadata:
     def rows(self) -> int:
         return self.init_state_columns.shape[0]
 
+    @property
+    def width(self) -> int:
+        """Token rows the graph reads; the full capacity unless a gear narrowed it."""
+        return self.slots if self.query_width is None else self.query_width
+
     def _check_state_table(self, state_indices: torch.Tensor) -> None:
         if state_indices.shape != (self.rows, self.slots):
             raise ValueError(
@@ -125,23 +138,36 @@ class SharedGDNTreeMetadata:
         self._check_state_table(state_indices)
         return state_indices.gather(1, self.init_state_columns).to(torch.int32)
 
-    @cached_property
-    def _verify_geometry(self) -> tuple[torch.Tensor, torch.Tensor]:
+    def _verify_geometry(self, width: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """Identity cell mapping over the full capacity, limited to ``width`` cells per row.
+
+        Every admitted node is a best-first slot prefix, so the first ``width``
+        cells of the full-width tables already describe the narrowed tree; the
+        kernel simply stops at the per-row length.
+        """
         device = self.init_state_columns.device
         token_indices = torch.arange(self.rows * self.slots, dtype=torch.long, device=device)
         actual_seq_lengths = torch.zeros(self.rows + 1, dtype=torch.int32, device=device)
-        actual_seq_lengths[1:].fill_(self.slots)
+        actual_seq_lengths[1:].fill_(width)
         return token_indices, actual_seq_lengths
 
     def bind_plan(
         self,
         state_indices: torch.Tensor,
         init_state_indices: torch.Tensor,
+        row_width: int | None = None,
     ) -> TreeVerifyPlan:
-        """Bind complete rows in token order to this group's physical pages."""
+        """Bind complete rows in token order to this group's physical pages.
+
+        ``row_width`` defaults to the step's graph width; the state tables keep
+        their full ``slots`` capacity so every gear graph shares one layout.
+        """
         self._check_state_table(state_indices)
         self._check_state_table(init_state_indices)
-        token_indices, actual_seq_lengths = self._verify_geometry
+        width = self.width if row_width is None else row_width
+        if not 1 <= width <= self.slots:
+            raise ValueError(f"The bound row width {width} must be within [1, {self.slots}].")
+        token_indices, actual_seq_lengths = self._verify_geometry(width)
         return TreeVerifyPlan(
             rows=self.rows,
             slots=self.slots,

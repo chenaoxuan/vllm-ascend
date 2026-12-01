@@ -49,9 +49,9 @@ from vllm_ascend.attention.context_parallel.common_cp import (
 )
 from vllm_ascend.attention.tree_spec import (
     align_up,
+    tree_batch_width,
     tree_decode_threshold,
     tree_spec_enabled,
-    tree_verify_shape,
 )
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
@@ -891,18 +891,16 @@ class AscendAttentionBackendImpl(AttentionImpl):
 
     @staticmethod
     def _tree_fia_bsnd_shape(num_tokens: int, num_decodes: int) -> tuple[int, int] | None:
-        """BSND only when tokens are ``k * (1+budget)`` matching ``num_decodes``.
+        """BSND only when tokens are ``num_decodes`` equal captured tree rows.
 
-        Other capture gears keep TND + 2D splitfuse; a 4D tree mask with
+        That is the full ``1 + budget`` or a gear of a tau-pruned tree; any
+        other batch keeps TND + 2D splitfuse, as a 4D tree mask with
         sparse 3 is invalid.
         """
-        bsnd = tree_verify_shape(num_tokens)
-        if bsnd is None:
+        width = tree_batch_width(num_tokens, num_decodes)
+        if width is None:
             return None
-        n_dec, _q_len = bsnd
-        if num_decodes > 0 and n_dec != num_decodes:
-            return None
-        return bsnd
+        return num_decodes, width
 
     def _tree_decode_fia_eligible(self, attn_metadata: AscendMetadata) -> bool:
         if not tree_spec_enabled():

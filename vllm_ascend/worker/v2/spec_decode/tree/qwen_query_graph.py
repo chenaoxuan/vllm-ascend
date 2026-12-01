@@ -85,27 +85,31 @@ class QwenTreeQueryGraphs:
         num_reqs = input_batch.num_reqs
         if num_reqs < 1 or input_batch.is_prefilling_np[:num_reqs].any():
             return False
-        if input_batch.num_tokens != num_reqs * self.query_len:
+        desc = input_batch.tree_target_graph_desc
+        manager = self.runner.cudagraph_manager
+        if desc is None or desc.cg_mode != CUDAGraphMode.FULL or manager is None:
             return False
-        if not (input_batch.num_scheduled_tokens[:num_reqs] == self.query_len).all():
+        # The FULL graph of this step may be a tau gear narrower than the tree
+        # capacity; its accepted rows and positions are compacted at that width.
+        # The private query graph is keyed by its tensor views, so every width
+        # keeps its own capture.
+        width = desc.uniform_token_count
+        if width is None or not 1 < width <= self.query_len:
+            return False
+        if input_batch.num_tokens != num_reqs * width:
+            return False
+        if not (input_batch.num_scheduled_tokens[:num_reqs] == width).all():
             return False
         # FULL metadata may include additional query offsets for padded rows.
         qsl = input_batch.query_start_loc_np[: num_reqs + 1]
         if qsl.shape != (num_reqs + 1,) or qsl[0] != 0:
             return False
-        if not ((qsl[1:] - qsl[:-1]) == self.query_len).all():
+        if not ((qsl[1:] - qsl[:-1]) == width).all():
             return False
-
-        desc = input_batch.tree_target_graph_desc
-        manager = self.runner.cudagraph_manager
         if (
-            desc is None
-            or desc.cg_mode != CUDAGraphMode.FULL
-            or desc.uniform_token_count != self.query_len
-            or desc.num_reqs != input_batch.num_reqs_after_padding
+            desc.num_reqs != input_batch.num_reqs_after_padding
             or desc.num_tokens != input_batch.num_tokens_after_padding
-            or desc.num_tokens != desc.num_reqs * self.query_len
-            or manager is None
+            or desc.num_tokens != desc.num_reqs * width
             or desc not in manager.graphs
             or manager.hidden_states is None
         ):

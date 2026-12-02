@@ -119,34 +119,34 @@ def _tree_recover_verify_kernel(
     chain_scratch_ptr,
     out_ptr,
     scale,
-    stride_g_token,
-    stride_g_head,
-    stride_beta_token,
-    stride_beta_head,
-    stride_q_token,
-    stride_q_head,
-    stride_k_token,
-    stride_k_head,
-    stride_v_token,
-    stride_v_head,
-    stride_checkpoint_page,
-    stride_checkpoint_head,
-    stride_checkpoint_v,
-    stride_checkpoint_k,
-    stride_replay_page,
-    stride_replay_head,
-    stride_replay_slot,
-    stride_replay_dim,
-    stride_out_token,
-    stride_out_head,
-    stride_parent_row,
-    stride_token_index,
-    stride_output_index,
-    stride_order_row,
-    stride_chain_row,
-    stride_chain_head,
-    stride_chain_split,
-    branches,
+    stride_g_token: tl.constexpr,
+    stride_g_head: tl.constexpr,
+    stride_beta_token: tl.constexpr,
+    stride_beta_head: tl.constexpr,
+    stride_q_token: tl.constexpr,
+    stride_q_head: tl.constexpr,
+    stride_k_token: tl.constexpr,
+    stride_k_head: tl.constexpr,
+    stride_v_token: tl.constexpr,
+    stride_v_head: tl.constexpr,
+    stride_checkpoint_page: tl.constexpr,
+    stride_checkpoint_head: tl.constexpr,
+    stride_checkpoint_v: tl.constexpr,
+    stride_checkpoint_k: tl.constexpr,
+    stride_replay_page: tl.constexpr,
+    stride_replay_head: tl.constexpr,
+    stride_replay_slot: tl.constexpr,
+    stride_replay_dim: tl.constexpr,
+    stride_out_token: tl.constexpr,
+    stride_out_head: tl.constexpr,
+    stride_parent_row: tl.constexpr,
+    stride_token_index: tl.constexpr,
+    stride_output_index: tl.constexpr,
+    stride_order_row: tl.constexpr,
+    stride_chain_row: tl.constexpr,
+    stride_chain_head: tl.constexpr,
+    stride_chain_split: tl.constexpr,
+    branches: tl.constexpr,
     num_key_heads: tl.constexpr,
     num_value_heads: tl.constexpr,
     K: tl.constexpr,
@@ -159,6 +159,7 @@ def _tree_recover_verify_kernel(
     HAS_ORDER: tl.constexpr,
     HAS_CHAIN: tl.constexpr,
     HAS_SNAP: tl.constexpr,
+    DIRECT_K: tl.constexpr,
 ):
     """Verify one request and emit records indexed by local tree slot."""
     pid_v = tl.program_id(0)
@@ -193,7 +194,11 @@ def _tree_recover_verify_kernel(
     last_walk_state = tl.zeros([BV, BK], tl.float32)
     key_head = head // (num_value_heads // num_key_heads)
 
-    for visit in range(0, MAX_S):
+    # The visit order places every live slot before unreachable padding. Avoid
+    # issuing record work for the inactive tail while retaining the live mask
+    # as a defensive invariant check.
+    active = end - start
+    for visit in range(0, active):
         if HAS_ORDER:
             # Parent-grouped visitation: children come after their parent and
             # siblings sit back to back, so the sibling state cache hits and
@@ -201,7 +206,7 @@ def _tree_recover_verify_kernel(
             local_slot = tl.load(order_ptr + row * stride_order_row + visit).to(tl.int32)
         else:
             local_slot = visit
-        live = local_slot < (end - start)
+        live = local_slot < active
         token_cell = start + local_slot
         if HAS_INDICES:
             src = tl.load(token_index_ptr + token_cell * stride_token_index).to(tl.int64)
@@ -253,7 +258,7 @@ def _tree_recover_verify_kernel(
                     snap_hit = snap_index >= 0
                     safe_snap = tl.maximum(snap_index, 0)
                     snap_head_stride = V * K
-                    snap_row_stride = branches.to(tl.int64) * (num_value_heads * snap_head_stride)
+                    snap_row_stride = branches * (num_value_heads * snap_head_stride)
                     chain_base = (
                         chain_scratch_ptr
                         + row.to(tl.int64) * stride_chain_row
@@ -288,11 +293,23 @@ def _tree_recover_verify_kernel(
                             mask=mask_v,
                             other=0.0,
                         ).to(tl.float32)
-                        ancestor_key = tl.load(
-                            record + (V + offs_k) * stride_replay_dim,
-                            mask=mask_k,
-                            other=0.0,
-                        ).to(tl.float32)
+                        if DIRECT_K:
+                            # Original BF16 K upcasts to exactly the FP32 bits previously
+                            # round-tripped through replay.
+                            ancestor_key = tl.load(
+                                k_ptr
+                                + (start + ancestor).to(tl.int64) * stride_k_token
+                                + key_head * stride_k_head
+                                + offs_k,
+                                mask=mask_k,
+                                other=0.0,
+                            ).to(tl.float32)
+                        else:
+                            ancestor_key = tl.load(
+                                record + (V + offs_k) * stride_replay_dim,
+                                mask=mask_k,
+                                other=0.0,
+                            ).to(tl.float32)
                         ancestor_decay = tl.load(
                             record + (V + K) * stride_replay_dim,
                         ).to(tl.float32)
@@ -368,11 +385,23 @@ def _tree_recover_verify_kernel(
                                 mask=mask_v,
                                 other=0.0,
                             ).to(tl.float32)
-                            ancestor_key = tl.load(
-                                record + (V + offs_k) * stride_replay_dim,
-                                mask=mask_k,
-                                other=0.0,
-                            ).to(tl.float32)
+                            if DIRECT_K:
+                                # Original BF16 K upcasts to exactly the FP32 bits previously
+                                # round-tripped through replay.
+                                ancestor_key = tl.load(
+                                    k_ptr
+                                    + (start + ancestor).to(tl.int64) * stride_k_token
+                                    + key_head * stride_k_head
+                                    + offs_k,
+                                    mask=mask_k,
+                                    other=0.0,
+                                ).to(tl.float32)
+                            else:
+                                ancestor_key = tl.load(
+                                    record + (V + offs_k) * stride_replay_dim,
+                                    mask=mask_k,
+                                    other=0.0,
+                                ).to(tl.float32)
                             ancestor_decay = tl.load(
                                 record + (V + K) * stride_replay_dim,
                             ).to(tl.float32)
@@ -406,11 +435,23 @@ def _tree_recover_verify_kernel(
                                 mask=mask_v & has_ancestor,
                                 other=0.0,
                             ).to(tl.float32)
-                            ancestor_key = tl.load(
-                                record + (V + offs_k) * stride_replay_dim,
-                                mask=mask_k & has_ancestor,
-                                other=0.0,
-                            ).to(tl.float32)
+                            if DIRECT_K:
+                                # Original BF16 K upcasts to exactly the FP32 bits previously
+                                # round-tripped through replay.
+                                ancestor_key = tl.load(
+                                    k_ptr
+                                    + (start + safe_cursor).to(tl.int64) * stride_k_token
+                                    + key_head * stride_k_head
+                                    + offs_k,
+                                    mask=mask_k & has_ancestor,
+                                    other=0.0,
+                                ).to(tl.float32)
+                            else:
+                                ancestor_key = tl.load(
+                                    record + (V + offs_k) * stride_replay_dim,
+                                    mask=mask_k & has_ancestor,
+                                    other=0.0,
+                                ).to(tl.float32)
                             ancestor_decay = tl.load(
                                 record + (V + K) * stride_replay_dim,
                                 mask=has_ancestor,
@@ -497,12 +538,21 @@ def _tree_recover_verify_kernel(
             + local_slot * stride_replay_slot
         )
         tl.store(record + offs_v * stride_replay_dim, correction, mask=mask_v & live)
-        # Every program instance stores the v-invariant key/decay record
-        # cells itself: sibling walks read ancestor records within the same
-        # launch, and cross-block write ordering is not guaranteed, so a
-        # single-writer guard would race. All blocks compute identical
-        # values; self-visibility within one instance is enough.
-        tl.store(record + (V + offs_k) * stride_replay_dim, k, mask=mask_k & live)
+        # Replay-K writer count is specialization-dependent. Decay retains
+        # the original all-tile self-visibility rule in either case.
+        if DIRECT_K:
+            # Verify walks consume original K, so one value tile can write the
+            # commit copy; commit is stream-ordered after this verify launch.
+            tl.store(
+                record + (V + offs_k) * stride_replay_dim,
+                k,
+                mask=mask_k & live & (pid_v == 0),
+            )
+        else:
+            # Indexed/normalized walks still consume replay K and require the
+            # original self-visibility discipline.
+            tl.store(record + (V + offs_k) * stride_replay_dim, k, mask=mask_k & live)
+        # Decay remains self-written by every tile: ancestor walks still read it.
         tl.store(record + (V + K) * stride_replay_dim, decay, mask=live)
         if HAS_SNAP:
             # Materialize the branch point: this program's carry state after
@@ -520,7 +570,7 @@ def _tree_recover_verify_kernel(
             ).to(tl.int32)
             safe_self = tl.maximum(self_index, 0)
             snap_head_stride = V * K
-            snap_row_stride = branches.to(tl.int64) * (num_value_heads * snap_head_stride)
+            snap_row_stride = branches * (num_value_heads * snap_head_stride)
             tl.store(
                 output_index_ptr
                 + row.to(tl.int64) * snap_row_stride
@@ -534,31 +584,32 @@ def _tree_recover_verify_kernel(
         prev_slot = tl.where(live, local_slot, prev_slot)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_layers"])
 def _tree_recover_commit_kernel(
     checkpoint_ptr,
+    state_base_addrs_ptr,
+    state_block_strides_ptr,
     replay_ptr,
-    state_ptr,
+    replay_base_addrs_ptr,
+    state_page_base_addrs_ptr,
+    root_index_base_addrs_ptr,
+    tree_row_base_addrs_ptr,
     state_page_ptr,
     path_ptr,
     accepted_ptr,
     tree_row_ptr,
     root_index_ptr,
-    stride_checkpoint_page,
-    stride_checkpoint_head,
-    stride_checkpoint_v,
-    stride_checkpoint_k,
+    stride_state_head,
+    stride_state_v,
+    stride_state_k,
     stride_replay_page,
     stride_replay_head,
     stride_replay_slot,
     stride_replay_dim,
-    stride_state_page,
-    stride_state_head,
-    stride_state_v,
-    stride_state_k,
     stride_state_page_table,
     stride_path_row,
     stride_root_index,
+    num_layers,
     num_value_heads: tl.constexpr,
     K: tl.constexpr,
     V: tl.constexpr,
@@ -566,25 +617,52 @@ def _tree_recover_commit_kernel(
     BK: tl.constexpr,
     BV: tl.constexpr,
 ):
-    """Compose records on the accepted path and write one checkpoint page."""
-    pid_v = tl.program_id(0)
-    head = tl.program_id(1)
-    row = tl.program_id(2)
-    if tl.load(tree_row_ptr + row) == 0:
+    """Compose records on the accepted path and write every layer's page.
+
+    One launch folds all GDN layers: the checkpoint pages and replay records
+    live in per-layer buffers owned by the KV cache and the attention layers,
+    so their base addresses (and the padded checkpoint block strides) are
+    gathered per layer from int64 tables instead of requiring a stacked copy.
+    Explicit one-dimensional indexing keeps request rows outermost across
+    Ascend Triton backends with different 3-D grid flattening orders (the
+    chain commit's discipline).
+    """
+    pid = tl.program_id(0)
+    value_tiles = tl.cdiv(V, BV)
+    pid_v = pid % value_tiles
+    pid_lhr = pid // value_tiles
+    layer_head_tiles = num_layers * num_value_heads
+    row = pid_lhr // layer_head_tiles
+    pid_lhr %= layer_head_tiles
+    layer = pid_lhr // num_value_heads
+    head = pid_lhr % num_value_heads
+
+    tree_row_base_addr = tl.load(tree_row_base_addrs_ptr + layer)
+    tree_row_base = tree_row_base_addr.to(tl.pointer_type(tree_row_ptr.dtype.element_ty))
+    if tl.load(tree_row_base + row) == 0:
         return
     accepted = tl.minimum(tl.maximum(tl.load(accepted_ptr + row), 1), MAX_S)
     # The destination root slot (state_pages[:, 0]) is not necessarily the
     # committed checkpoint after the previous tree accepted a deeper node.
-    # Use the accepted-cursor page captured by the builder.
-    root_page = tl.load(root_index_ptr + row * stride_root_index).to(tl.int64)
-    root_base = checkpoint_ptr + root_page * stride_checkpoint_page + head * stride_checkpoint_head
+    # Use the accepted-cursor page captured by the layer's own cache group.
+    root_index_base_addr = tl.load(root_index_base_addrs_ptr + layer)
+    root_index_base = root_index_base_addr.to(tl.pointer_type(root_index_ptr.dtype.element_ty))
+    root_page = tl.load(root_index_base + row * stride_root_index).to(tl.int64)
+
+    state_base_addr = tl.load(state_base_addrs_ptr + layer)
+    state_block_stride = tl.load(state_block_strides_ptr + layer)
+    state_ptr = state_base_addr.to(tl.pointer_type(checkpoint_ptr.dtype.element_ty))
+    root_base = state_ptr + root_page * state_block_stride + head * stride_state_head
+    replay_base_addr = tl.load(replay_base_addrs_ptr + layer)
+    replay_ptr_base = replay_base_addr.to(tl.pointer_type(replay_ptr.dtype.element_ty))
+
     offs_k = tl.arange(0, BK)
     offs_v = pid_v * BV + tl.arange(0, BV)
     mask_k = offs_k < K
     mask_v = offs_v < V
     mask_state = mask_v[:, None] & mask_k[None, :]
     initial = tl.load(
-        root_base + offs_v[:, None] * stride_checkpoint_v + offs_k[None, :] * stride_checkpoint_k,
+        root_base + offs_v[:, None] * stride_state_v + offs_k[None, :] * stride_state_k,
         mask=mask_state,
         other=0.0,
     ).to(tl.float32)
@@ -609,7 +687,7 @@ def _tree_recover_commit_kernel(
         ).to(tl.int64)
         slot = tl.where(record_index == 0, 0, child_slot)
         record = (
-            replay_ptr
+            replay_ptr_base
             + row * stride_replay_page
             + head * stride_replay_head
             + slot * stride_replay_slot
@@ -634,10 +712,12 @@ def _tree_recover_commit_kernel(
         tl.load(path_ptr + row * stride_path_row + safe_last),
         0,
     )
+    state_page_base_addr = tl.load(state_page_base_addrs_ptr + layer)
+    state_page_base = state_page_base_addr.to(tl.pointer_type(state_page_ptr.dtype.element_ty))
     dst_page = tl.load(
-        state_page_ptr + row * stride_state_page_table + final_slot
+        state_page_base + row * stride_state_page_table + final_slot
     ).to(tl.int64)
-    dst = state_ptr + dst_page * stride_state_page + head * stride_state_head
+    dst = state_ptr + dst_page * state_block_stride + head * stride_state_head
     state = initial * decay_product[None, :] + correction_sum
     tl.store(
         dst + offs_v[:, None] * stride_state_v + offs_k[None, :] * stride_state_k,
@@ -766,9 +846,25 @@ def tree_recoverssm_verify(
         HAS_ORDER=has_order,
         HAS_CHAIN=has_chain,
         HAS_SNAP=has_snap,
+        DIRECT_K=(not has_indices) and (not use_qk_l2norm_in_kernel),
         num_warps=max(1, int(os.getenv("RECOVERSSM_WARPS", "4"))),
     )
     return out
+
+
+def _int64_address_table(tensors: list[torch.Tensor], stride0: bool = False) -> torch.Tensor:
+    """Pack per-layer base addresses (or block strides) into an int64 table.
+
+    The checkpoint pages and replay records live in per-layer buffers owned by
+    the KV cache and the attention layers respectively, so a single commit
+    launch gathers their addresses from these tables instead of stacking them
+    (which would copy every layer's state every step).
+    """
+    if not tensors:
+        raise ValueError("address table needs at least one layer")
+    device = tensors[0].device
+    values = [t.stride(0) if stride0 else t.data_ptr() for t in tensors]
+    return torch.tensor(values, dtype=torch.int64, device=device)
 
 
 def tree_recoverssm_commit(
@@ -779,14 +875,27 @@ def tree_recoverssm_commit(
     path_node_ids: torch.Tensor,
     accepted_records: torch.Tensor,
     tree_rows: torch.Tensor,
+    state_base_addrs: torch.Tensor,
+    state_block_strides: torch.Tensor,
+    replay_base_addrs: torch.Tensor,
+    state_page_base_addrs: torch.Tensor,
+    root_index_base_addrs: torch.Tensor,
+    tree_row_base_addrs: torch.Tensor,
 ) -> None:
-    """Commit an accepted path into the destination page table.
+    """Commit an accepted path into every layer's destination page table.
 
     ``path_node_ids`` contains 1-based child node ids; the state table is
     ``[R,S]`` and therefore destination slot is the node id itself.
     ``accepted_records`` includes the root record (root-only is 1) and excludes
     the sampler's trailing bonus record. ``root_state_indices`` identifies the
     committed checkpoint page selected by the previous accepted cursor.
+    ``checkpoint_state``/``replay_cache`` are reference tensors that only
+    provide dtype and non-block strides; ``state_base_addrs`` and
+    ``replay_base_addrs`` select each layer's storage, and
+    ``state_block_strides`` carries each layer's (padded) page stride.
+    Cache groups own different tree tables, so the state-page, accepted-root
+    and live-row addresses are also selected per layer.  Their shapes and
+    strides match the reference tensors, while their contents need not.
     (A branch-snapshot seed for this walk was evaluated and dropped: the
     path scan cost more than the shortened tail saved — 60.6us -> 64.1us at
     bs16 geometry — while adding a second rounding trajectory for the
@@ -797,18 +906,30 @@ def tree_recoverssm_commit(
     if root_state_indices.ndim != 1 or root_state_indices.shape[0] != rows:
         raise ValueError("root_state_indices must have one page index per tree row")
     _, hv, dv, dk = checkpoint_state.shape
+    num_layers = state_base_addrs.shape[0]
+    address_tables = (
+        state_base_addrs,
+        state_block_strides,
+        replay_base_addrs,
+        state_page_base_addrs,
+        root_index_base_addrs,
+        tree_row_base_addrs,
+    )
+    if any(table.shape != (num_layers,) or table.dtype != torch.int64 for table in address_tables):
+        raise ValueError("state/replay/tree address tables must be int64 [L] tensors")
     max_s = replay_cache.shape[2]
     block_v = min(triton.next_power_of_2(dv), 32)
-    grid = (triton.cdiv(dv, block_v), hv, rows)
+    value_tiles = triton.cdiv(dv, block_v)
+    grid = (value_tiles * num_layers * hv * rows,)
     _tree_recover_commit_kernel[grid](
-        checkpoint_state, replay_cache, checkpoint_state, state_pages, path_node_ids,
-        accepted_records, tree_rows, root_state_indices,
-        checkpoint_state.stride(0), checkpoint_state.stride(1),
-        checkpoint_state.stride(2), checkpoint_state.stride(3),
+        checkpoint_state, state_base_addrs, state_block_strides,
+        replay_cache, replay_base_addrs,
+        state_page_base_addrs, root_index_base_addrs, tree_row_base_addrs,
+        state_pages, path_node_ids, accepted_records, tree_rows, root_state_indices,
+        checkpoint_state.stride(1), checkpoint_state.stride(2), checkpoint_state.stride(3),
         replay_cache.stride(0), replay_cache.stride(1), replay_cache.stride(2), replay_cache.stride(3),
-        checkpoint_state.stride(0), checkpoint_state.stride(1),
-        checkpoint_state.stride(2), checkpoint_state.stride(3), state_pages.stride(0),
-        path_node_ids.stride(0), root_state_indices.stride(0),
+        state_pages.stride(0), path_node_ids.stride(0), root_state_indices.stride(0),
+        num_layers,
         num_value_heads=hv, K=dk, V=dv, MAX_S=max_s, BK=triton.next_power_of_2(dk), BV=block_v,
         num_warps=4,
     )

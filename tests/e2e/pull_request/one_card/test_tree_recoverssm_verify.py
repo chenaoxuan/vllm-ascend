@@ -27,6 +27,7 @@ from vllm.v1.kv_cache_interface import MambaSpec
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
 from vllm_ascend.ops.gdn_attn_builder import AscendGDNAttentionMetadataBuilder
 from vllm_ascend.ops.triton.spec_decode.tree.recover_ssm import (
+    _int64_address_table,
     get_tree_snapshot_state,
     tree_recoverssm_commit,
     tree_recoverssm_verify,
@@ -250,6 +251,12 @@ def test_recoverssm_records_match_reference_and_checkpoint_stays_read_only():
         path_node_ids=path_node_ids,
         accepted_records=accepted,
         tree_rows=tree_rows,
+        state_base_addrs=_int64_address_table([pool]),
+        state_block_strides=_int64_address_table([pool], stride0=True),
+        replay_base_addrs=_int64_address_table([replay_cache]),
+        state_page_base_addrs=_int64_address_table([state_pages]),
+        root_index_base_addrs=_int64_address_table([roots]),
+        tree_row_base_addrs=_int64_address_table([tree_rows]),
     )
     torch.npu.synchronize()
     torch.testing.assert_close(pool[dst_0].cpu().double(), ref_state_0, rtol=1e-3, atol=1e-3)
@@ -258,6 +265,40 @@ def test_recoverssm_records_match_reference_and_checkpoint_stays_read_only():
         if page in (20, 21, dst_0, dst_1):
             continue
         assert (pool[page] == _SENTINEL).all(), f"page {page} was written during commit"
+
+    # The single-launch form folds layers from distinct cache groups.  Give
+    # the second layer different state-page and root tables: sharing the
+    # first group's tables (the production regression this covers) would
+    # read the wrong checkpoint and write the wrong destination pages.
+    pool_b = pool.clone()
+    for page in range(num_pages):
+        if page not in (20, 21):
+            pool_b[page].fill_(_SENTINEL)
+    replay_b = replay_cache.clone()
+    state_pages_b = torch.tensor([[24, 6, 7, 8], [25, 9, 10, 11]], dtype=torch.int32, device=device)
+    roots_b = torch.tensor([21, 20], dtype=torch.int32, device=device)
+    ref_state_b0, dst_b0 = _reference_commit(pool_b, ref_records, state_pages_b, roots_b, path_node_ids, 3, 0)
+    ref_state_b1, dst_b1 = _reference_commit(pool_b, ref_records, state_pages_b, roots_b, path_node_ids, 2, 1)
+    tree_recoverssm_commit(
+        checkpoint_state=pool,
+        replay_cache=replay_cache,
+        state_pages=state_pages,
+        root_state_indices=roots,
+        path_node_ids=path_node_ids,
+        accepted_records=accepted,
+        tree_rows=tree_rows,
+        state_base_addrs=_int64_address_table([pool, pool_b]),
+        state_block_strides=_int64_address_table([pool, pool_b], stride0=True),
+        replay_base_addrs=_int64_address_table([replay_cache, replay_b]),
+        state_page_base_addrs=_int64_address_table([state_pages, state_pages_b]),
+        root_index_base_addrs=_int64_address_table([roots, roots_b]),
+        tree_row_base_addrs=_int64_address_table([tree_rows, tree_rows]),
+    )
+    torch.npu.synchronize()
+    torch.testing.assert_close(pool[dst_0].cpu().double(), ref_state_0, rtol=1e-3, atol=1e-3)
+    torch.testing.assert_close(pool[dst_1].cpu().double(), ref_state_1, rtol=1e-3, atol=1e-3)
+    torch.testing.assert_close(pool_b[dst_b0].cpu().double(), ref_state_b0, rtol=1e-3, atol=1e-3)
+    torch.testing.assert_close(pool_b[dst_b1].cpu().double(), ref_state_b1, rtol=1e-3, atol=1e-3)
 
 
 @pytest.mark.e2e_coverage(
@@ -774,3 +815,101 @@ def test_recoverssm_branch_snapshots_bitwise_match_walks():
         o1, r1 = run_case(True)
         assert torch.equal(o1, o0), tabs
         assert torch.equal(r1, r0), tabs
+
+
+@pytest.mark.e2e_coverage(
+    arch="mamba_ssm",
+    feature="spec_decode",
+    parallel="",
+    deploy="",
+    hardware="A2",
+    quantization="BF16",
+    graph_mode="full_decode_only",
+)
+@torch.inference_mode()
+def test_recoverssm_ragged_rows_skip_dead_tail_records():
+    """The active-prefix verify loop must not touch dead tail slots.
+
+    Ragged rows end with unreachable slots; the visit order must keep every
+    live slot inside ``[0, active)`` so the scan bound can drop the tail.
+    All walk forms must stay bitwise identical on the packed live tokens and
+    the replay cells of dead slots must keep their sentinel — no record work
+    may be issued for them.
+    """
+    device = torch.device("npu")
+    slots = 12
+    active = [12, 8, 5]  # full row plus two ragged rows
+    rows = len(active)
+
+    tables = []
+    for width in active:
+        # Branchy head then a chain: live slots form a real tree, the dead
+        # tail is unreachable (parent -1), matching padded request tables.
+        table = [-1] + [(slot - 1) // 2 if slot < 6 else slot - 1 for slot in range(1, slots)]
+        table[width:] = [-1] * (slots - width)
+        tables.append(table)
+    parent_slots = torch.tensor(tables, dtype=torch.int32, device=device)
+    branch_dev = torch.empty_like(parent_slots)
+    orders = build_tree_visit_order(parent_slots, branch_idx=branch_dev)
+    torch.npu.synchronize()
+    assert branch_dev.cpu().tolist() == [_host_branch_table(row, 8) for row in tables]
+    for row, width in enumerate(active):
+        assert max(orders[row, :width].tolist()) < width
+        if width < slots:
+            assert min(orders[row, width:].tolist()) >= width
+
+    hk = hv = 2
+    dk, dv = 16, 32
+    scale = dk**-0.5
+    offsets = [0]
+    for width in active:
+        offsets.append(offsets[-1] + width)
+    tokens = offsets[-1]
+    qsl_partial = torch.tensor(offsets, dtype=torch.int32, device=device)
+    roots = torch.arange(rows, dtype=torch.int32, device=device)
+    pool = torch.randn(rows + 4, hv, dv, dk, device=device)
+    v_tiles = (dv + verify_block_v(dv) - 1) // verify_block_v(dv)
+    chain_scratch = torch.zeros((rows, hv, v_tiles, slots), dtype=torch.int32, device=device)
+    snapshot = get_tree_snapshot_state(rows, hv, dv, dk, device)
+
+    torch.manual_seed(20261204)
+    q = torch.randn(tokens, hk, dk, device=device).to(torch.bfloat16)
+    k = torch.randn(tokens, hk, dk, device=device).to(torch.bfloat16)
+    v = torch.randn(tokens, hv, dv, device=device).to(torch.bfloat16)
+    g = -torch.rand(tokens, hv, device=device).float() * 0.4
+    beta = torch.rand(tokens, hv, device=device).to(torch.bfloat16)
+
+    def run(form):
+        replay = torch.full((rows, hv, slots, dv + dk + 1), 7.0, dtype=torch.float32, device=device)
+        out = tree_recoverssm_verify(
+            g, beta, q, k, v,
+            checkpoint_state=pool,
+            replay_cache=replay,
+            query_start_loc=qsl_partial,
+            root_state_indices=roots,
+            parent_slots=parent_slots,
+            scale=scale,
+            use_qk_l2norm_in_kernel=False,
+            visit_order=orders if form != "backward" else None,
+            chain_scratch=chain_scratch if form != "backward" else None,
+            branch_index=branch_dev if form == "snapshot" else None,
+            snapshot_state=snapshot if form == "snapshot" else None,
+        )
+        torch.npu.synchronize()
+        return out, replay
+
+    # Snapshot only short-circuits the walk inside the forward form, so it
+    # stays bitwise; the backward fallback composes in a different FP32
+    # summation order and is checked within the reference tolerance band
+    # (same discipline as the records test above).
+    ref_out, ref_replay = run("forward")
+    snap_out, snap_replay = run("snapshot")
+    assert torch.equal(snap_out, ref_out)
+    assert torch.equal(snap_replay, ref_replay)
+    back_out, back_replay = run("backward")
+    torch.testing.assert_close(back_out.cpu().double(), ref_out.cpu().double(), rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(back_replay.cpu().double(), ref_replay.cpu().double(), rtol=1e-3, atol=1e-3)
+
+    for label, replay in (("forward", ref_replay), ("snapshot", snap_replay), ("backward", back_replay)):
+        for row, width in enumerate(active):
+            assert (replay[row, :, width:] == 7.0).all(), f"{label}: dead tail written on row {row}"

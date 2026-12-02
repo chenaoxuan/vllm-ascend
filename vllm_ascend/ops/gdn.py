@@ -75,48 +75,37 @@ _RECOVERSSM_DEBUG_COMMIT = os.getenv("RECOVERSSM_DEBUG_COMMIT", "0") == "1"
 _RECOVERSSM_DEBUG_STEP = 0
 
 
-def _tree_recover_debug_commit(layer, commit_fn, ssm_state, acceptance, current_meta):
-    """Commit wrapper that dumps the acceptance bookkeeping when armed.
+def _tree_recover_debug_dump(layer, acceptance, current_meta):
+    """Dump the acceptance bookkeeping the commit kernel consumes when armed.
 
     Enabled with RECOVERSSM_DEBUG_COMMIT=1: prints, for the first steps and
-    the first row, the quantities the commit kernel consumes, so the
-    path/count/page conventions can be checked against the sampler.
+    the first row, the path/count/page conventions the single-launch commit
+    folds into every layer, so they can be checked against the sampler.
     """
     global _RECOVERSSM_DEBUG_STEP
-    if _RECOVERSSM_DEBUG_COMMIT and _RECOVERSSM_DEBUG_STEP < 30:
-        _RECOVERSSM_DEBUG_STEP += 1
-        try:
-            n = int(acceptance.num_sampled[0].item())
-            path = acceptance.path_node_ids[0].cpu().tolist()
-            endpoint = int(acceptance.last_accepted_node_id[0].item())
-            pages = current_meta.tree_state_pages[0].cpu().tolist()
-            root = int(current_meta.tree_root_state_indices[0].item())
-            accepted = min(max(n, 1), len(pages))
-            final_slot = path[accepted - 2] if accepted > 1 else 0
-            replay = layer._tree_recover_replay_cache[: current_meta.tree_state_pages.shape[0]]
-            nonzero = float(replay[0, :, : max(n, 1)].ne(0).float().mean().item())
-            print(
-                f"[recoverssm-commit] step={_RECOVERSSM_DEBUG_STEP} n={n} path={path[:6]} "
-                f"endpoint={endpoint} root_page={root} pages0={pages[:6]} "
-                f"final_slot={final_slot} dst_page={pages[final_slot] if final_slot < len(pages) else -1} "
-                f"expect_dst=pages[{endpoint}]={pages[endpoint] if endpoint < len(pages) else -1} "
-                f"record_nonzero={nonzero:.3f}",
-                flush=True,
-            )
-        except Exception as exc:  # pragma: no cover - debug only
-            print(f"[recoverssm-commit] debug dump failed: {exc}", flush=True)
-    return commit_fn(
-        checkpoint_state=ssm_state,
-        replay_cache=layer._tree_recover_replay_cache[: current_meta.tree_state_pages.shape[0]],
-        state_pages=current_meta.tree_state_pages,
-        root_state_indices=current_meta.tree_root_state_indices,
-        path_node_ids=acceptance.path_node_ids,
-        # num_sampled = matched children + the final bonus/replacement token,
-        # and the recurrent records are root + matched children: the bonus
-        # token becomes next step's root, so the counts coincide.
-        accepted_records=acceptance.num_sampled.to(torch.int32),
-        tree_rows=current_meta.tree_row_mask,
-    )
+    if not _RECOVERSSM_DEBUG_COMMIT or _RECOVERSSM_DEBUG_STEP >= 30:
+        return
+    _RECOVERSSM_DEBUG_STEP += 1
+    try:
+        n = int(acceptance.num_sampled[0].item())
+        path = acceptance.path_node_ids[0].cpu().tolist()
+        endpoint = int(acceptance.last_accepted_node_id[0].item())
+        pages = current_meta.tree_state_pages[0].cpu().tolist()
+        root = int(current_meta.tree_root_state_indices[0].item())
+        accepted = min(max(n, 1), len(pages))
+        final_slot = path[accepted - 2] if accepted > 1 else 0
+        replay = layer._tree_recover_replay_cache[: current_meta.tree_state_pages.shape[0]]
+        nonzero = float(replay[0, :, : max(n, 1)].ne(0).float().mean().item())
+        print(
+            f"[recoverssm-commit] step={_RECOVERSSM_DEBUG_STEP} n={n} path={path[:6]} "
+            f"endpoint={endpoint} root_page={root} pages0={pages[:6]} "
+            f"final_slot={final_slot} dst_page={pages[final_slot] if final_slot < len(pages) else -1} "
+            f"expect_dst=pages[{endpoint}]={pages[endpoint] if endpoint < len(pages) else -1} "
+            f"record_nonzero={nonzero:.3f}",
+            flush=True,
+        )
+    except Exception as exc:  # pragma: no cover - debug only
+        print(f"[recoverssm-commit] debug dump failed: {exc}", flush=True)
 
 
 @lru_cache(maxsize=1)
@@ -925,7 +914,6 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 # no per-node full state page is materialized during verify.
                 from vllm_ascend.ops.triton.spec_decode.tree.recover_ssm import (
                     get_tree_snapshot_state,
-                    tree_recoverssm_commit,
                     tree_recoverssm_verify,
                     tree_snapshot_branches,
                 )
@@ -1035,23 +1023,13 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 committers = meta.tree_recover_committers
                 if committers is not None:
                     # FULL graph replay does not execute this Python branch
-                    # again. Register once per attention layer for this
-                    # builder-owned list, so every GDN layer commits its own
-                    # replayed SSM state. The callback reads the *current*
-                    # step's metadata (passed by the model state) and this
-                    # layer's cache for that step's row count, so replays of
-                    # any captured batch size commit from fresh tables.
+                    # again. Register each GDN layer once on its builder-owned
+                    # list; the model-state commit coordinator gathers the
+                    # registered layers and folds every layer's replayed SSM
+                    # state into the accepted path with a single launch.
                     registered_list = getattr(self, "_tree_recover_committer_list", None)
                     if registered_list is not committers:
-                        committers.append(
-                            lambda acceptance, current_meta, _layer=self, _state=ssm_state: _tree_recover_debug_commit(
-                                _layer,
-                                tree_recoverssm_commit,
-                                _state,
-                                acceptance,
-                                current_meta,
-                            )
-                        )
+                        committers.append(self)
                         self._tree_recover_committer_list = committers
             elif verify_plan is not None:
                 core_attn_out_spec = _verify_gdn_tree_indexed(

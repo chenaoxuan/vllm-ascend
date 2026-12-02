@@ -44,10 +44,13 @@ RECOVERSSM_VISIT_ORDER = os.getenv("RECOVERSSM_VISIT_ORDER", "1") not in ("0", "
 def _tree_visit_order_kernel(
     parent_ptr,
     order_ptr,
+    branch_ptr,
     scratch_ptr,
     stride_parent_row,
     stride_order_row,
+    stride_branch_row,
     stride_scratch_row,
+    branches_cap,
     S: tl.constexpr,
     BS: tl.constexpr,
 ):
@@ -76,6 +79,20 @@ def _tree_visit_order_kernel(
     fc_base = scratch_ptr + row * stride_scratch_row
     tl.store(fc_base + offs, first_child, mask=live)
     tl.store(fc_base + S + offs, next_sibling, mask=live)
+
+    # Branch-point table for the verify kernel's snapshot path: a slot with
+    # >=2 live children is jumped back to by every subtree but its first, so
+    # it receives a compact snapshot slot ranked by slot id (capped at
+    # ``branches_cap``; overflow branch points keep -1 and the verify kernel
+    # falls back to the ancestor walk for them).  ``is_child`` is already
+    # materialized above, so this is one extra masked reduction — no extra
+    # launch, and the host never touches the topology.
+    child_count = tl.sum(tl.where(is_child, 1, 0), axis=1)
+    is_branch = (child_count >= 2) & live
+    below = (offs[None, :] < offs[:, None]) & is_branch[None, :]
+    branch_rank = tl.sum(tl.where(below, 1, 0), axis=1)
+    branch_index = tl.where(is_branch & (branch_rank < branches_cap), branch_rank, -1)
+    tl.store(branch_ptr + row * stride_branch_row + offs, branch_index, mask=live)
 
     # Scalar preorder chase in [1]-shaped tiles (vector gathers in loops do
     # not lower on this frontend; scalar loads in static loops do).
@@ -126,13 +143,19 @@ def _tree_visit_order_kernel(
         current = tl.where(take_chase, slot, current)
 
 
-def build_tree_visit_order(parent_slots: torch.Tensor) -> torch.Tensor:
+def build_tree_visit_order(
+    parent_slots: torch.Tensor,
+    branch_idx: torch.Tensor | None = None,
+    branches_cap: int = 8,
+) -> torch.Tensor:
     """Compute the chain-first visitation order for ``[R, S]`` parent slots.
 
     Returns an int32 ``[R, S]`` tensor whose rows list the slots in preorder.
-    Production wiring should launch the kernel directly against graph-stable
-    order/scratch buffers; this helper allocates fresh tensors for tests and
-    benchmarks.
+    When ``branch_idx`` is given (an int32 ``[R, S]`` out tensor), the same
+    launch also fills the compact branch-point table consumed by the verify
+    kernel's snapshot path.  Production wiring should launch the kernel
+    directly against graph-stable order/scratch buffers; this helper
+    allocates fresh tensors for tests and benchmarks.
     """
     if parent_slots.ndim != 2:
         raise ValueError("parent_slots must be [R, S]")
@@ -140,13 +163,18 @@ def build_tree_visit_order(parent_slots: torch.Tensor) -> torch.Tensor:
     device = parent_slots.device
     order = torch.empty((rows, slots), dtype=torch.int32, device=device)
     scratch = torch.empty((rows, 2 * slots), dtype=torch.int32, device=device)
+    if branch_idx is None:
+        branch_idx = torch.empty((rows, slots), dtype=torch.int32, device=device)
     _tree_visit_order_kernel[(rows,)](
         parent_slots,
         order,
+        branch_idx,
         scratch,
         parent_slots.stride(0),
         order.stride(0),
+        branch_idx.stride(0),
         scratch.stride(0),
+        branches_cap,
         S=slots,
         BS=triton.next_power_of_2(slots),
         num_warps=1,

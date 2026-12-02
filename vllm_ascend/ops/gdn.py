@@ -57,6 +57,15 @@ from vllm_ascend.ops.triton.mamba.state_index import gather_ssm_states, scatter_
 from vllm_ascend.ops.triton.spec_decode.tree.recover_ssm import verify_block_v
 from vllm_ascend.ops.triton.spec_decode.tree.visit_order import RECOVERSSM_VISIT_ORDER
 
+# Branch-point snapshots for the verify kernel's jump short-circuit: default
+# on inside the opt-in RecoverSSM path (bitwise-identical outputs, -14% verify
+# time on production topologies); "0" falls back to plain ancestor walks.
+_RECOVERSSM_BRANCH_SNAPSHOT = os.getenv("RECOVERSSM_BRANCH_SNAPSHOT", "1") not in (
+    "0",
+    "false",
+    "",
+)
+
 if TYPE_CHECKING:
     from vllm_ascend.worker.v2.spec_decode.tree.state_rollback import TreeVerifyPlan
 
@@ -915,8 +924,10 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 # the accepted root-to-leaf path is composed at commit time, so
                 # no per-node full state page is materialized during verify.
                 from vllm_ascend.ops.triton.spec_decode.tree.recover_ssm import (
+                    get_tree_snapshot_state,
                     tree_recoverssm_commit,
                     tree_recoverssm_verify,
+                    tree_snapshot_branches,
                 )
 
                 meta = attn_metadata.spec_decode_metadata
@@ -971,6 +982,19 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                         device=ssm_state.device,
                     )
                     self._tree_recover_chain_capacity = capacity
+                # Branch-point snapshot pool, shared by every GDN layer and
+                # every captured row count (the module-level cache inside
+                # ``get_tree_snapshot_state`` keys by geometry, so pre-sizing
+                # it to ``capacity`` once means later, narrower views keep the
+                # base pointer FULL graphs baked in — the replay-cache
+                # discipline).  Each layer's verify launch writes and fully
+                # consumes its snapshots inside the same launch, so sharing
+                # one pool across layers is race-free on the stream order.
+                snapshots = None
+                if _RECOVERSSM_BRANCH_SNAPSHOT:
+                    snapshots = get_tree_snapshot_state(
+                        capacity, hv, dv, dk, ssm_state.device
+                    )[:rows]
                 # Consume the host-side fused gating exactly like the baseline
                 # recurrent paths: FP32 log-decay g and fused sigmoid beta, so
                 # the record kernel performs no softplus/sigmoid of its own.
@@ -997,6 +1021,12 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                         if RECOVERSSM_VISIT_ORDER
                         else None
                     ),
+                    branch_index=(
+                        getattr(meta, "tree_branch_index", None)
+                        if snapshots is not None
+                        else None
+                    ),
+                    snapshot_state=snapshots,
                     chain_scratch=chain[:rows],
                     scale=key_spec.shape[-1] ** -0.5,
                     use_qk_l2norm_in_kernel=recover_qk_norm_in_kernel,

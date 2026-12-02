@@ -100,6 +100,19 @@ class AscendTreeMambaHybridAttnMetadata(MambaHybridAttnMetadata):
         if self.tree_prev_path is not None and self.tree_prev_num_sampled is not None:
             kwargs["prev_path_node_ids"] = self.tree_prev_path[:num_reqs]
             kwargs["prev_num_sampled"] = self.tree_prev_num_sampled[:num_reqs]
+        # Every cache group's builder rebuilds the same visit order from the
+        # same per-step parent table; without a shared tree (mixed prefill+
+        # decode steps never get one) a step-scoped stamp carried through
+        # this per-step metadata lets the first group launch the order
+        # kernel and the rest copy its graph-stable buffers.  Only the
+        # RecoverSSM path consumes it, so keep flag-off builds pristine.
+        if getattr(attn_metadata_builder, "tree_recoverssm", False):
+            stamp = getattr(self, "_recoverssm_order_stamp", None)
+            if stamp is None:
+                from vllm_ascend.ops.gdn_attn_builder import _StepOrderStamp
+
+                stamp = self._recoverssm_order_stamp = _StepOrderStamp()
+            kwargs["tree_order_stamp"] = stamp
         tree = self.shared_gdn_tree
         if (
             tree is not None

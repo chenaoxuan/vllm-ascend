@@ -46,14 +46,38 @@ from vllm_ascend.ops.triton.fla.utils import (
     prepare_update_chunk_offsets,
 )
 from vllm_ascend.ops.triton.mamba.gdn_prepare import prepare_gdn
+from vllm_ascend.ops.triton.spec_decode.tree.recover_ssm import (
+    tree_snapshot_branches,
+)
 from vllm_ascend.ops.triton.spec_decode.tree.visit_order import (
     RECOVERSSM_VISIT_ORDER,
     _tree_visit_order_kernel,
 )
 
 # Cross-builder dedupe state for the visit-order refresh: (device, slots) ->
-# (shared-metadata creation stamp, the buffer that holds the computed order).
+# (shared-metadata creation stamp, the order buffer, the branch-index buffer).
 _TREE_ORDER_REFRESH_STATE: dict = {}
+
+
+class _StepOrderStamp:
+    """Step-scoped dedupe stamp for builds without a shared tree.
+
+    Mixed prefill+decode steps never get a ``SharedGDNTreeMetadata`` (it
+    requires a complete uniform speculative batch), yet every cache group's
+    builder still refreshes the same visit order from the same per-step
+    parent table.  The per-step model-specific attention metadata carries one
+    of these stamps and hands it to every group's ``build()`` via
+    ``get_extra_attn_kwargs``, so it is shared across the groups of a step
+    and distinct from every integer tree stamp — the first group launches,
+    the rest copy its buffers.  It must not be attached to per-group builder
+    metadata: ``build_attn_metadata`` replaces the common metadata per
+    attention group, so anything stored there is group-local.
+    """
+
+    __slots__ = ("seq",)
+
+    def __init__(self) -> None:
+        self.seq = self
 
 if TYPE_CHECKING:
     from vllm_ascend.worker.v2.spec_decode.tree.shared_metadata import SharedGDNTreeMetadata
@@ -302,6 +326,10 @@ class GDNSpecDecodeMetadata:
     tree_parent_slots: torch.Tensor | None = None
     # RecoverSSM: parent-grouped slot visitation order for the verify scan.
     tree_visit_order: torch.Tensor | None = None
+    # RecoverSSM: compact branch-point table (slot -> snapshot rank, -1 = none)
+    # refreshed by the same visit-order launch; consumed by the verify
+    # kernel's branch-snapshot jumps.
+    tree_branch_index: torch.Tensor | None = None
     tree_query_start_loc: torch.Tensor | None = None
     tree_row_mask: torch.Tensor | None = None
     # Filled by the GDN forward: per-layer FP32 packed replay records.
@@ -560,6 +588,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         self.tree_parent_slots_buffer: torch.Tensor | None = None
         self.tree_visit_order_buffer: torch.Tensor | None = None
         self.tree_visit_scratch_buffer: torch.Tensor | None = None
+        self.tree_branch_index_buffer: torch.Tensor | None = None
         self.tree_root_state_indices_buffer: torch.Tensor | None = None
         self.tree_row_mask_buffer: torch.Tensor | None = None
         # Upper bound (exclusive) of rows that may currently hold True in
@@ -717,6 +746,13 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         # tables it rebuilds each refresh, one [slots] block each per row.
         self.tree_visit_scratch_buffer = torch.empty(
             (capacity, 2 * slots), dtype=torch.int32, device=device
+        )
+        # Compact branch-point table (same launch as the visit order): slot
+        # id -> snapshot rank for nodes with >=2 live children, -1 otherwise.
+        # The verify kernel's snapshot jumps read it; graph-stable like every
+        # other tree_recover buffer.
+        self.tree_branch_index_buffer = torch.full(
+            (capacity, slots), -1, dtype=torch.int32, device=device
         )
         self.tree_root_state_indices_buffer = torch.empty(
             (capacity,), dtype=torch.int32, device=device
@@ -1051,6 +1087,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         tree_root_state_indices: torch.Tensor | None,
         tree_row_mask: torch.Tensor | None,
         row_count: int,
+        tree: "SharedGDNTreeMetadata | None" = None,
     ) -> tuple[
         torch.Tensor | None,
         torch.Tensor | None,
@@ -1118,7 +1155,13 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         self._tree_row_mask_true_extent = max(
             actual_rows, extent if extent > row_count else 0
         )
-        visit_order = self._refresh_tree_visit_order(row_count)
+        # ``tree`` carries this step's shared-metadata creation stamp: when the
+        # build validated complete rows against the shared tree, the first
+        # cache-group builder to materialize launches the visit-order kernel
+        # and records the stamped entry, and the remaining groups (same step,
+        # same topology) copy the few-KB buffers instead of each paying the
+        # launch plus chase latency on the verify dependency chain.
+        visit_order = self._refresh_tree_visit_order(row_count, tree=tree)
         return (
             state_pages_buffer[:row_count],
             parent_slots_buffer[:row_count],
@@ -1159,15 +1202,41 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         # each step (~20 groups on the hybrid target) and the content is
         # identical, so the first builder for a creation stamp launches the
         # kernel and the rest copy its few-KB buffer instead of each paying
-        # the chase latency on the verify dependency chain.  The generic
-        # build path passes no stamp and invalidates the entry, keeping the
-        # next FULL refresh a real recompute.
+        # the chase latency on the verify dependency chain.  Both the FULL
+        # refresh path and the generic build path stamp when the shared tree
+        # is available (the build validates complete rows against it first);
+        # only a stampless build (mixed prefill, no shared metadata) still
+        # invalidates the entry, keeping the next stamped refresh a real
+        # recompute.
         seq = getattr(tree, "seq", None)
         key = (
             self.tree_parent_slots_buffer.device.index,
             self.tree_parent_slots_buffer.shape[1],
         )
         entry = _TREE_ORDER_REFRESH_STATE.get(key)
+        if os.getenv("RECOVERSSM_DEBUG_ORDER"):
+            hit = bool(
+                entry is not None
+                and seq is not None
+                and entry[0] == seq
+                and entry[1] is not self.tree_visit_order_buffer
+            )
+            seq_dbg = (
+                f"step:{id(seq) & 0xffff:x}"
+                if isinstance(seq, _StepOrderStamp)
+                else seq
+            )
+            entry_dbg = (
+                f"step:{id(entry[0]) & 0xffff:x}"
+                if isinstance(entry[0], _StepOrderStamp)
+                else entry[0]
+            ) if entry else None
+            print(
+                f"[order-dbg] grp={id(self) & 0xffff:x} seq={seq_dbg} rows={row_count} "
+                f"entry_seq={entry_dbg} -> "
+                f"{'COPY' if hit else 'LAUNCH'}",
+                flush=True,
+            )
         if (
             entry is not None
             and seq is not None
@@ -1175,22 +1244,30 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             and entry[1] is not self.tree_visit_order_buffer
         ):
             self.tree_visit_order_buffer[:row_count].copy_(entry[1][:row_count])
+            self.tree_branch_index_buffer[:row_count].copy_(entry[2][:row_count])
             return self.tree_visit_order_buffer[:row_count]
         parent_slots_buffer = self.tree_parent_slots_buffer
         slots = parent_slots_buffer.shape[1]
         _tree_visit_order_kernel[(row_count,)](
             parent_slots_buffer,
             self.tree_visit_order_buffer,
+            self.tree_branch_index_buffer,
             self.tree_visit_scratch_buffer,
             parent_slots_buffer.stride(0),
             self.tree_visit_order_buffer.stride(0),
+            self.tree_branch_index_buffer.stride(0),
             self.tree_visit_scratch_buffer.stride(0),
+            tree_snapshot_branches(),
             S=slots,
             BS=1 << max(0, (slots - 1).bit_length()),
             num_warps=1,
         )
         if seq is not None:
-            _TREE_ORDER_REFRESH_STATE[key] = (seq, self.tree_visit_order_buffer)
+            _TREE_ORDER_REFRESH_STATE[key] = (
+                seq,
+                self.tree_visit_order_buffer,
+                self.tree_branch_index_buffer,
+            )
         else:
             _TREE_ORDER_REFRESH_STATE.pop(key, None)
         return self.tree_visit_order_buffer[:row_count]
@@ -1240,6 +1317,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         tree_state_pages: torch.Tensor | None = None,
         tree_parent_slots: torch.Tensor | None = None,
         tree_visit_order: torch.Tensor | None = None,
+        tree_branch_index: torch.Tensor | None = None,
         tree_root_state_indices: torch.Tensor | None = None,
         tree_row_mask: torch.Tensor | None = None,
     ) -> GDNAttentionMetadata:
@@ -1336,6 +1414,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             tree_root_state_indices=tree_root_state_indices,
             tree_parent_slots=tree_parent_slots,
             tree_visit_order=tree_visit_order,
+            tree_branch_index=tree_branch_index,
             tree_query_start_loc=(
                 attn_metadata.spec_query_start_loc
                 if tree_state_pages is not None and self.tree_recoverssm
@@ -1538,6 +1617,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         prev_path_node_ids: torch.Tensor | None = None,
         prev_num_sampled: torch.Tensor | None = None,
         shared_gdn_tree: "SharedGDNTreeMetadata | None" = None,
+        tree_order_stamp: "_StepOrderStamp | None" = None,
     ) -> GDNAttentionMetadata:
         runtime_batch = num_actual_reqs is not None
         # Normalize FIA's full-width dummy queries before slicing requests:
@@ -2053,6 +2133,16 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             tree_recover_root_pages,
             tree_recover_rows,
             tree_row_count,
+            tree=(
+                shared_gdn_tree
+                if shared_gdn_tree is not None
+                else tree_order_stamp
+            ),
+        )
+        tree_recover_branch_index = (
+            self.tree_branch_index_buffer[:tree_row_count]
+            if self.tree_branch_index_buffer is not None
+            else None
         )
         self._attach_non_spec_prefill_metadata(
             attn_metadata, non_spec_chunked_prefill_metadata, non_spec_conv1d_cache_indices
@@ -2066,6 +2156,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             tree_state_pages=tree_recover_state_pages,
             tree_parent_slots=tree_recover_parent_slots,
             tree_visit_order=tree_recover_visit_order,
+            tree_branch_index=tree_recover_branch_index,
             tree_root_state_indices=tree_recover_root_pages,
             tree_row_mask=tree_recover_rows,
         )
@@ -2551,6 +2642,7 @@ class AscendGDNHostMetadataBuilder(AscendGDNAttentionMetadataBuilder):
         prev_path_node_ids: torch.Tensor | None = None,
         prev_num_sampled: torch.Tensor | None = None,
         shared_gdn_tree: "SharedGDNTreeMetadata | None" = None,
+        tree_order_stamp: "_StepOrderStamp | None" = None,
     ) -> GDNAttentionMetadata:
         self._ensure_conv_index_buffers()
         self._ensure_conv_output_buffer()
@@ -2591,6 +2683,7 @@ class AscendGDNHostMetadataBuilder(AscendGDNAttentionMetadataBuilder):
             prev_path_node_ids=prev_path_node_ids,
             prev_num_sampled=prev_num_sampled,
             shared_gdn_tree=shared_gdn_tree,
+            tree_order_stamp=tree_order_stamp,
         )
         metadata.pcp_context = getattr(common_attn_metadata, "pcp_context", None)
         if complete and metadata.spec_decode_metadata is not None:

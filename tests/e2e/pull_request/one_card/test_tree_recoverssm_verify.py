@@ -27,8 +27,10 @@ from vllm.v1.kv_cache_interface import MambaSpec
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
 from vllm_ascend.ops.gdn_attn_builder import AscendGDNAttentionMetadataBuilder
 from vllm_ascend.ops.triton.spec_decode.tree.recover_ssm import (
+    get_tree_snapshot_state,
     tree_recoverssm_commit,
     tree_recoverssm_verify,
+    verify_block_v,
 )
 from vllm_ascend.ops.triton.spec_decode.tree.visit_order import build_tree_visit_order
 from vllm_ascend.worker.v2.model_states.tree_mamba_hybrid import AscendTreeMambaHybridModelState
@@ -632,3 +634,143 @@ def test_recoverssm_flag_routes_metadata_and_keeps_baseline_plan():
 
     metadata_bs1_off = _spec_metadata(builder_off, model_state_off, live_rows=1, graph_rows=1, prefix=2)
     assert metadata_bs1_off.spec_decode_metadata.actual_seq_lengths.cpu().tolist() == [0, width]
+
+
+def _host_branch_table(parents, cap):
+    """Compact branch table: slot -> rank among >=2-children slots, else -1."""
+    slots = len(parents)
+    counts = {}
+    for c in range(1, slots):
+        p = parents[c]
+        if p >= 0:
+            counts[p] = counts.get(p, 0) + 1
+    out, rank = [-1] * slots, 0
+    for s in range(slots):
+        if counts.get(s, 0) >= 2:
+            if rank < cap:
+                out[s] = rank
+            rank += 1
+    return out
+
+
+def test_recoverssm_branch_snapshots_bitwise_match_walks():
+    """Branch-point snapshots short-circuit walks without changing any bit.
+
+    ``build_tree_visit_order(branch_idx=...)`` folds the compact branch table
+    into the same launch the builder refreshes; the verify kernel then seeds
+    sibling jumps from FP32 snapshot slots instead of recomposing ancestor
+    chains.  Because a snapshot stores exactly the register bits the scan
+    carried past that node, outputs and records must stay BITWISE identical
+    to the plain walk path — on branchy forests, under the rank cap (extra
+    branch points fall back to walks), and on chains (no branch points at
+    all, snapshot args still passed).
+    """
+    device = torch.device("npu")
+    cap = 2  # exercise the overflow fallback inside the same test
+
+    # Branchy fixed forest: every row has >= cap+1 branch points.
+    fixed = [
+        [-1, 0, 0, 0, 1, 1, 2, 2],
+        [-1, 0, 0, 1, 1, 3, 3, 4],
+        [-1, 0, 1, 2, 3, 4, 5, 6],  # pure chain: zero branch points
+    ]
+    table = torch.tensor(fixed, dtype=torch.int32, device=device)
+    branch_dev = torch.empty_like(table)
+    orders = build_tree_visit_order(table, branch_idx=branch_dev, branches_cap=cap)
+    torch.npu.synchronize()
+    assert branch_dev.cpu().tolist() == [_host_branch_table(row, cap) for row in fixed]
+
+    rows, slots = len(fixed), len(fixed[0])
+    tokens = rows * slots
+    hk = hv = 2
+    dk, dv = 16, 32
+    scale = dk**-0.5
+    pool = torch.randn(rows + 4, hv, dv, dk, device=device)
+    roots = torch.arange(rows, dtype=torch.int32, device=device)
+    query_start_loc = torch.arange(0, tokens + 1, slots, dtype=torch.int32, device=device)
+    parent_slots = table
+    v_tiles = (dv + verify_block_v(dv) - 1) // verify_block_v(dv)
+    chain_scratch = torch.zeros((rows, hv, v_tiles, slots), dtype=torch.int32, device=device)
+    snapshot = get_tree_snapshot_state(rows, hv, dv, dk, device)
+
+    torch.manual_seed(20261202)
+    q = torch.randn(tokens, hk, dk, device=device).to(torch.bfloat16)
+    k = torch.randn(tokens, hk, dk, device=device).to(torch.bfloat16)
+    v = torch.randn(tokens, hv, dv, device=device).to(torch.bfloat16)
+    g = -torch.rand(tokens, hv, device=device).float() * 0.4
+    beta = torch.rand(tokens, hv, device=device).to(torch.bfloat16)
+
+    def run(snap):
+        replay = torch.zeros((rows, hv, slots, dv + dk + 1), dtype=torch.float32, device=device)
+        out = tree_recoverssm_verify(
+            g, beta, q, k, v,
+            checkpoint_state=pool,
+            replay_cache=replay,
+            query_start_loc=query_start_loc,
+            root_state_indices=roots,
+            parent_slots=parent_slots,
+            scale=scale,
+            use_qk_l2norm_in_kernel=False,
+            visit_order=orders,
+            chain_scratch=chain_scratch,
+            branch_index=branch_dev if snap else None,
+            snapshot_state=snapshot if snap else None,
+        )
+        torch.npu.synchronize()
+        return out, replay
+
+    ref_out, ref_replay = run(False)
+    snap_out, snap_replay = run(True)
+    assert torch.equal(snap_out, ref_out)
+    assert torch.equal(snap_replay, ref_replay)
+
+    # Random forests: parents strictly below the slot id, dead slots and
+    # second roots sprinkled in — the device branch table must match the
+    # host reference and the snap arm must stay bitwise on each shape.
+    torch.manual_seed(20261203)
+    for _ in range(6):
+        r = int(torch.randint(1, 5, (1,)).item())
+        s = int(torch.randint(3, 17, (1,)).item())
+        tabs = []
+        for _row in range(r):
+            tabs.append([-1] + [int(torch.randint(-1, slot, (1,)).item()) for slot in range(1, s)])
+        t = torch.tensor(tabs, dtype=torch.int32, device=device)
+        b = torch.empty_like(t)
+        o = build_tree_visit_order(t, branch_idx=b, branches_cap=cap)
+        torch.npu.synchronize()
+        assert b.cpu().tolist() == [_host_branch_table(row, cap) for row in tabs]
+        tok = r * s
+        q = torch.randn(tok, hk, dk, device=device).to(torch.bfloat16)
+        k = torch.randn(tok, hk, dk, device=device).to(torch.bfloat16)
+        v = torch.randn(tok, hv, dv, device=device).to(torch.bfloat16)
+        g = -torch.rand(tok, hv, device=device).float() * 0.4
+        beta = torch.rand(tok, hv, device=device).to(torch.bfloat16)
+        qsl = torch.arange(0, tok + 1, s, dtype=torch.int32, device=device)
+        rt = torch.arange(r, dtype=torch.int32, device=device)
+        pl = torch.randn(r + 4, hv, dv, dk, device=device)
+        cs = torch.zeros((r, hv, v_tiles, s), dtype=torch.int32, device=device)
+        sn = get_tree_snapshot_state(r, hv, dv, dk, device)
+
+        def run_case(snap):
+            rep = torch.zeros((r, hv, s, dv + dk + 1), dtype=torch.float32, device=device)
+            out = tree_recoverssm_verify(
+                g, beta, q, k, v,
+                checkpoint_state=pl,
+                replay_cache=rep,
+                query_start_loc=qsl,
+                root_state_indices=rt,
+                parent_slots=t,
+                scale=scale,
+                use_qk_l2norm_in_kernel=False,
+                visit_order=o,
+                chain_scratch=cs,
+                branch_index=b if snap else None,
+                snapshot_state=sn if snap else None,
+            )
+            torch.npu.synchronize()
+            return out, rep
+
+        o0, r0 = run_case(False)
+        o1, r1 = run_case(True)
+        assert torch.equal(o1, o0), tabs
+        assert torch.equal(r1, r0), tabs

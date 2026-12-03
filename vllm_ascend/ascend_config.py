@@ -525,6 +525,9 @@ class TreeSpecConfig:
 
     budget: int = Field(ge=1, le=128, strict=True)
     candidate_size: Literal[64] = 64
+    # Opt-in GDN RecoverSSM direct state-page verification (tree speculation).
+    # When False (default) the baseline MegaTree verify path is untouched.
+    gdn_ssm_enabled: bool = False
 
     def validate_runtime(self, vllm_config: VllmConfig) -> None:
         spec = vllm_config.speculative_config
@@ -549,6 +552,13 @@ class TreeSpecConfig:
             raise ValueError("MegaTree does not support pipeline or prefill context parallelism")
         if parallel.decode_context_parallel_size != 1 or spec.draft_decode_context_parallel_size not in (None, 1):
             raise ValueError("MegaTree does not support decode context parallelism")
+        if self.gdn_ssm_enabled and vllm_config.scheduler_config.async_scheduling:
+            # The RecoverSSM commit reads the acceptance against this step's
+            # attention metadata after the forward pass; async scheduling may
+            # already have swapped in the next step's tables by then.
+            raise ValueError(
+                "tree_spec_config.gdn_ssm_enabled requires synchronous scheduling"
+            )
 
 
 _TREE_SPEC_CONFIG_ADAPTER = TypeAdapter(TreeSpecConfig)

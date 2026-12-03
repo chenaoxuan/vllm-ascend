@@ -41,6 +41,17 @@ import torch
 # fixed-width indexed verification for wider trees.
 GDN_TREE_DIRECT_VERIFY_MAX_SLOTS = 16
 
+# State blocks the RecoverSSM record path allocates per request. The record
+# mechanism never reads per-node pages back — verify composes states from
+# replay records and commit writes one accepted-path page — so root (verify
+# read) + checkpoint (commit write) already satisfy it; the third block keeps
+# the row's shared conv page (block 0, owned whole by the conv kernel) outside
+# the SSM rotation. The ``[R, slots]`` state-page table keeps its shape and
+# maps columns onto the ring cyclically; see the builder's
+# ``_select_spec_state_indices`` for why the mechanism's page invariants
+# survive that mapping. The baseline MegaTree path keeps one block per node.
+RECOVERSSM_STATE_RING_BLOCKS = 3
+
 
 def tree_state_slot_count(vllm_config) -> int | None:
     """Number of GDN state slots needed per request.

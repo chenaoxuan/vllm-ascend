@@ -25,6 +25,11 @@ class TreeCommitCoordinator:
             self.qwen_query_graphs = QwenTreeQueryGraphs(runner, stats=model_state.tree_graph_stats)
 
     def commit(self, idx_mapping, acceptance: TreeAcceptance, *, num_rejected) -> None:
+        # Compose the RecoverSSM replay records of the accepted path into the
+        # destination checkpoint pages before advancing the state cursor.
+        callback = getattr(self.model_state, "commit_tree_recoverssm", None)
+        if callable(callback):
+            callback(acceptance)
         self.model_state.stage_tree_acceptance(acceptance, num_rejected)
         self.compactor.run(idx_mapping, acceptance)
 

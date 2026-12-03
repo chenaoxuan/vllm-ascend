@@ -160,6 +160,7 @@ def _tree_recover_verify_kernel(
     HAS_CHAIN: tl.constexpr,
     HAS_SNAP: tl.constexpr,
     DIRECT_K: tl.constexpr,
+    EXACT_TILE: tl.constexpr,
 ):
     """Verify one request and emit records indexed by local tree slot."""
     pid_v = tl.program_id(0)
@@ -171,22 +172,42 @@ def _tree_recover_verify_kernel(
 
     offs_k = tl.arange(0, BK)
     offs_v = pid_v * BV + tl.arange(0, BV)
-    mask_k = offs_k < K
-    mask_v = offs_v < V
-    mask_state = mask_v[:, None] & mask_k[None, :]
+    # EXACT_TILE (K == BK and V % BV == 0): boundary mask components vanish, so
+    # hot-path loads/stores keep only runtime conditions (live, snapshot hits,
+    # pid_v == 0) and lower to unpredicated wide vector accesses.
+    if EXACT_TILE:
+        mask_k = None
+        mask_v = None
+        mask_state = None
+    else:
+        mask_k = offs_k < K
+        mask_v = offs_v < V
+        mask_state = mask_v[:, None] & mask_k[None, :]
     page_base = (
         checkpoint_ptr
         + root_page * stride_checkpoint_page
         + head * stride_checkpoint_head
     )
-    root_state = tl.load(
-        page_base
-        + offs_v[:, None] * stride_checkpoint_v
-        + offs_k[None, :] * stride_checkpoint_k,
-        mask=mask_state,
-        other=0.0,
-    ).to(tl.float32)
-    state = root_state
+    # Lazy root: the checkpoint tile is loaded only where an arm consumes it
+    # instead of persisting across the whole visit loop -- a persistent third
+    # [BV, BK] FP32 tile overflows the 192KB UB budget as BV grows. Full
+    # walks only start at multi-child branch points and snapshots absorb most
+    # of those, so reloads are rare.
+    if EXACT_TILE:
+        state = tl.load(
+            page_base
+            + offs_v[:, None] * stride_checkpoint_v
+            + offs_k[None, :] * stride_checkpoint_k,
+        ).to(tl.float32)
+    else:
+        root_state = tl.load(
+            page_base
+            + offs_v[:, None] * stride_checkpoint_v
+            + offs_k[None, :] * stride_checkpoint_k,
+            mask=mask_state,
+            other=0.0,
+        ).to(tl.float32)
+        state = root_state
     prev_slot = tl.full((), -1, tl.int32)
     # Consecutive siblings share a parent: cache the last walk's composed
     # parent state so a sibling group pays the ancestor walk once.
@@ -279,7 +300,14 @@ def _tree_recover_verify_kernel(
                             other=-1,
                         )
                         cursor = tl.where(has_ancestor, next_cursor, -1)
-                    state = root_state
+                    if EXACT_TILE:
+                        state = tl.load(
+                            page_base
+                            + offs_v[:, None] * stride_checkpoint_v
+                            + offs_k[None, :] * stride_checkpoint_k,
+                        ).to(tl.float32)
+                    else:
+                        state = root_state
                     for j in range(0, depth):
                         ancestor = tl.load(chain_base + (depth - 1 - j)).to(tl.int64)
                         record = (
@@ -288,28 +316,46 @@ def _tree_recover_verify_kernel(
                             + head * stride_replay_head
                             + ancestor * stride_replay_slot
                         )
-                        ancestor_correction = tl.load(
-                            record + offs_v * stride_replay_dim,
-                            mask=mask_v,
-                            other=0.0,
-                        ).to(tl.float32)
+                        if EXACT_TILE:
+                            ancestor_correction = tl.load(
+                                record + offs_v * stride_replay_dim,
+                            ).to(tl.float32)
+                        else:
+                            ancestor_correction = tl.load(
+                                record + offs_v * stride_replay_dim,
+                                mask=mask_v,
+                                other=0.0,
+                            ).to(tl.float32)
                         if DIRECT_K:
                             # Original BF16 K upcasts to exactly the FP32 bits previously
                             # round-tripped through replay.
-                            ancestor_key = tl.load(
-                                k_ptr
-                                + (start + ancestor).to(tl.int64) * stride_k_token
-                                + key_head * stride_k_head
-                                + offs_k,
-                                mask=mask_k,
-                                other=0.0,
-                            ).to(tl.float32)
+                            if EXACT_TILE:
+                                ancestor_key = tl.load(
+                                    k_ptr
+                                    + (start + ancestor).to(tl.int64) * stride_k_token
+                                    + key_head * stride_k_head
+                                    + offs_k,
+                                ).to(tl.float32)
+                            else:
+                                ancestor_key = tl.load(
+                                    k_ptr
+                                    + (start + ancestor).to(tl.int64) * stride_k_token
+                                    + key_head * stride_k_head
+                                    + offs_k,
+                                    mask=mask_k,
+                                    other=0.0,
+                                ).to(tl.float32)
                         else:
-                            ancestor_key = tl.load(
-                                record + (V + offs_k) * stride_replay_dim,
-                                mask=mask_k,
-                                other=0.0,
-                            ).to(tl.float32)
+                            if EXACT_TILE:
+                                ancestor_key = tl.load(
+                                    record + (V + offs_k) * stride_replay_dim,
+                                ).to(tl.float32)
+                            else:
+                                ancestor_key = tl.load(
+                                    record + (V + offs_k) * stride_replay_dim,
+                                    mask=mask_k,
+                                    other=0.0,
+                                ).to(tl.float32)
                         ancestor_decay = tl.load(
                             record + (V + K) * stride_replay_dim,
                         ).to(tl.float32)
@@ -325,16 +371,28 @@ def _tree_recover_verify_kernel(
                     # one extra [BV, BK] FP32 tile alive, and issuing it
                     # before the walk overflowed the 192KB UB budget at
                     # BV=64.
-                    snap_state = tl.load(
-                        output_index_ptr
-                        + row.to(tl.int64) * snap_row_stride
-                        + safe_snap.to(tl.int64) * (num_value_heads * snap_head_stride)
-                        + head.to(tl.int64) * snap_head_stride
-                        + offs_v[:, None] * K
-                        + offs_k[None, :],
-                        mask=mask_state & snap_hit,
-                        other=0.0,
-                    )
+                    if EXACT_TILE:
+                        snap_state = tl.load(
+                            output_index_ptr
+                            + row.to(tl.int64) * snap_row_stride
+                            + safe_snap.to(tl.int64) * (num_value_heads * snap_head_stride)
+                            + head.to(tl.int64) * snap_head_stride
+                            + offs_v[:, None] * K
+                            + offs_k[None, :],
+                            mask=snap_hit,
+                            other=0.0,
+                        )
+                    else:
+                        snap_state = tl.load(
+                            output_index_ptr
+                            + row.to(tl.int64) * snap_row_stride
+                            + safe_snap.to(tl.int64) * (num_value_heads * snap_head_stride)
+                            + head.to(tl.int64) * snap_head_stride
+                            + offs_v[:, None] * K
+                            + offs_k[None, :],
+                            mask=mask_state & snap_hit,
+                            other=0.0,
+                        )
                     state = tl.where(snap_hit, snap_state, state)
                     last_walk_parent = parent
                     last_walk_state = state
@@ -371,7 +429,14 @@ def _tree_recover_verify_kernel(
                                 other=-1,
                             )
                             cursor = tl.where(has_ancestor, next_cursor, -1)
-                        state = root_state
+                        if EXACT_TILE:
+                            state = tl.load(
+                                page_base
+                                + offs_v[:, None] * stride_checkpoint_v
+                                + offs_k[None, :] * stride_checkpoint_k,
+                            ).to(tl.float32)
+                        else:
+                            state = root_state
                         for j in range(0, depth):
                             ancestor = tl.load(chain_base + (depth - 1 - j)).to(tl.int64)
                             record = (
@@ -380,28 +445,46 @@ def _tree_recover_verify_kernel(
                                 + head * stride_replay_head
                                 + ancestor * stride_replay_slot
                             )
-                            ancestor_correction = tl.load(
-                                record + offs_v * stride_replay_dim,
-                                mask=mask_v,
-                                other=0.0,
-                            ).to(tl.float32)
+                            if EXACT_TILE:
+                                ancestor_correction = tl.load(
+                                    record + offs_v * stride_replay_dim,
+                                ).to(tl.float32)
+                            else:
+                                ancestor_correction = tl.load(
+                                    record + offs_v * stride_replay_dim,
+                                    mask=mask_v,
+                                    other=0.0,
+                                ).to(tl.float32)
                             if DIRECT_K:
                                 # Original BF16 K upcasts to exactly the FP32 bits previously
                                 # round-tripped through replay.
-                                ancestor_key = tl.load(
-                                    k_ptr
-                                    + (start + ancestor).to(tl.int64) * stride_k_token
-                                    + key_head * stride_k_head
-                                    + offs_k,
-                                    mask=mask_k,
-                                    other=0.0,
-                                ).to(tl.float32)
+                                if EXACT_TILE:
+                                    ancestor_key = tl.load(
+                                        k_ptr
+                                        + (start + ancestor).to(tl.int64) * stride_k_token
+                                        + key_head * stride_k_head
+                                        + offs_k,
+                                    ).to(tl.float32)
+                                else:
+                                    ancestor_key = tl.load(
+                                        k_ptr
+                                        + (start + ancestor).to(tl.int64) * stride_k_token
+                                        + key_head * stride_k_head
+                                        + offs_k,
+                                        mask=mask_k,
+                                        other=0.0,
+                                    ).to(tl.float32)
                             else:
-                                ancestor_key = tl.load(
-                                    record + (V + offs_k) * stride_replay_dim,
-                                    mask=mask_k,
-                                    other=0.0,
-                                ).to(tl.float32)
+                                if EXACT_TILE:
+                                    ancestor_key = tl.load(
+                                        record + (V + offs_k) * stride_replay_dim,
+                                    ).to(tl.float32)
+                                else:
+                                    ancestor_key = tl.load(
+                                        record + (V + offs_k) * stride_replay_dim,
+                                        mask=mask_k,
+                                        other=0.0,
+                                    ).to(tl.float32)
                             ancestor_decay = tl.load(
                                 record + (V + K) * stride_replay_dim,
                             ).to(tl.float32)
@@ -430,28 +513,52 @@ def _tree_recover_verify_kernel(
                                 + head * stride_replay_head
                                 + safe_cursor.to(tl.int64) * stride_replay_slot
                             )
-                            correction = tl.load(
-                                record + offs_v * stride_replay_dim,
-                                mask=mask_v & has_ancestor,
-                                other=0.0,
-                            ).to(tl.float32)
-                            if DIRECT_K:
-                                # Original BF16 K upcasts to exactly the FP32 bits previously
-                                # round-tripped through replay.
-                                ancestor_key = tl.load(
-                                    k_ptr
-                                    + (start + safe_cursor).to(tl.int64) * stride_k_token
-                                    + key_head * stride_k_head
-                                    + offs_k,
-                                    mask=mask_k & has_ancestor,
+                            if EXACT_TILE:
+                                correction = tl.load(
+                                    record + offs_v * stride_replay_dim,
+                                    mask=has_ancestor,
                                     other=0.0,
                                 ).to(tl.float32)
                             else:
-                                ancestor_key = tl.load(
-                                    record + (V + offs_k) * stride_replay_dim,
-                                    mask=mask_k & has_ancestor,
+                                correction = tl.load(
+                                    record + offs_v * stride_replay_dim,
+                                    mask=mask_v & has_ancestor,
                                     other=0.0,
                                 ).to(tl.float32)
+                            if DIRECT_K:
+                                # Original BF16 K upcasts to exactly the FP32 bits previously
+                                # round-tripped through replay.
+                                if EXACT_TILE:
+                                    ancestor_key = tl.load(
+                                        k_ptr
+                                        + (start + safe_cursor).to(tl.int64) * stride_k_token
+                                        + key_head * stride_k_head
+                                        + offs_k,
+                                        mask=has_ancestor,
+                                        other=0.0,
+                                    ).to(tl.float32)
+                                else:
+                                    ancestor_key = tl.load(
+                                        k_ptr
+                                        + (start + safe_cursor).to(tl.int64) * stride_k_token
+                                        + key_head * stride_k_head
+                                        + offs_k,
+                                        mask=mask_k & has_ancestor,
+                                        other=0.0,
+                                    ).to(tl.float32)
+                            else:
+                                if EXACT_TILE:
+                                    ancestor_key = tl.load(
+                                        record + (V + offs_k) * stride_replay_dim,
+                                        mask=has_ancestor,
+                                        other=0.0,
+                                    ).to(tl.float32)
+                                else:
+                                    ancestor_key = tl.load(
+                                        record + (V + offs_k) * stride_replay_dim,
+                                        mask=mask_k & has_ancestor,
+                                        other=0.0,
+                                    ).to(tl.float32)
                             ancestor_decay = tl.load(
                                 record + (V + K) * stride_replay_dim,
                                 mask=has_ancestor,
@@ -467,7 +574,15 @@ def _tree_recover_verify_kernel(
                                 other=-1,
                             )
                             cursor = tl.where(has_ancestor, next_cursor, -1)
-                        state = root_state * decay_product[None, :] + correction_sum
+                        if EXACT_TILE:
+                            root_state_lazy = tl.load(
+                                page_base
+                                + offs_v[:, None] * stride_checkpoint_v
+                                + offs_k[None, :] * stride_checkpoint_k,
+                            ).to(tl.float32)
+                            state = root_state_lazy * decay_product[None, :] + correction_sum
+                        else:
+                            state = root_state * decay_product[None, :] + correction_sum
                         # The baseline sibling path reloads the parent's checkpoint
                         # page, which stores BF16; compose to the same boundary
                         # precision so node logits match the state-page trajectory.
@@ -477,27 +592,50 @@ def _tree_recover_verify_kernel(
             else:
                 state = last_walk_state
 
-        q = tl.load(
-            q_ptr
-            + src * stride_q_token
-            + key_head * stride_q_head
-            + offs_k,
-            mask=mask_k & live,
-            other=0.0,
-        ).to(tl.float32)
-        k = tl.load(
-            k_ptr
-            + src * stride_k_token
-            + key_head * stride_k_head
-            + offs_k,
-            mask=mask_k & live,
-            other=0.0,
-        ).to(tl.float32)
-        v = tl.load(
-            v_ptr + src * stride_v_token + head * stride_v_head + offs_v,
-            mask=mask_v & live,
-            other=0.0,
-        ).to(tl.float32)
+        if EXACT_TILE:
+            q = tl.load(
+                q_ptr
+                + src * stride_q_token
+                + key_head * stride_q_head
+                + offs_k,
+                mask=live,
+                other=0.0,
+            ).to(tl.float32)
+            k = tl.load(
+                k_ptr
+                + src * stride_k_token
+                + key_head * stride_k_head
+                + offs_k,
+                mask=live,
+                other=0.0,
+            ).to(tl.float32)
+            v = tl.load(
+                v_ptr + src * stride_v_token + head * stride_v_head + offs_v,
+                mask=live,
+                other=0.0,
+            ).to(tl.float32)
+        else:
+            q = tl.load(
+                q_ptr
+                + src * stride_q_token
+                + key_head * stride_q_head
+                + offs_k,
+                mask=mask_k & live,
+                other=0.0,
+            ).to(tl.float32)
+            k = tl.load(
+                k_ptr
+                + src * stride_k_token
+                + key_head * stride_k_head
+                + offs_k,
+                mask=mask_k & live,
+                other=0.0,
+            ).to(tl.float32)
+            v = tl.load(
+                v_ptr + src * stride_v_token + head * stride_v_head + offs_v,
+                mask=mask_v & live,
+                other=0.0,
+            ).to(tl.float32)
         if USE_QK_L2NORM:
             # Match the ordinary GDN path: l2norm_fwd writes the normalized
             # vectors back in the input (BF16) dtype before recurrent math.
@@ -525,11 +663,18 @@ def _tree_recover_verify_kernel(
         correction = (v - tl.sum(decayed_state * k[None, :], axis=1)) * beta
         state = decayed_state + correction[:, None] * k[None, :]
         output = tl.sum(state * (q * scale)[None, :], axis=1)
-        tl.store(
-            out_ptr + dst * stride_out_token + head * stride_out_head + offs_v,
-            output,
-            mask=mask_v & live,
-        )
+        if EXACT_TILE:
+            tl.store(
+                out_ptr + dst * stride_out_token + head * stride_out_head + offs_v,
+                output,
+                mask=live,
+            )
+        else:
+            tl.store(
+                out_ptr + dst * stride_out_token + head * stride_out_head + offs_v,
+                output,
+                mask=mask_v & live,
+            )
 
         record = (
             replay_ptr
@@ -537,21 +682,34 @@ def _tree_recover_verify_kernel(
             + head * stride_replay_head
             + local_slot * stride_replay_slot
         )
-        tl.store(record + offs_v * stride_replay_dim, correction, mask=mask_v & live)
+        if EXACT_TILE:
+            tl.store(record + offs_v * stride_replay_dim, correction, mask=live)
+        else:
+            tl.store(record + offs_v * stride_replay_dim, correction, mask=mask_v & live)
         # Replay-K writer count is specialization-dependent. Decay retains
         # the original all-tile self-visibility rule in either case.
         if DIRECT_K:
             # Verify walks consume original K, so one value tile can write the
             # commit copy; commit is stream-ordered after this verify launch.
-            tl.store(
-                record + (V + offs_k) * stride_replay_dim,
-                k,
-                mask=mask_k & live & (pid_v == 0),
-            )
+            if EXACT_TILE:
+                tl.store(
+                    record + (V + offs_k) * stride_replay_dim,
+                    k,
+                    mask=live & (pid_v == 0),
+                )
+            else:
+                tl.store(
+                    record + (V + offs_k) * stride_replay_dim,
+                    k,
+                    mask=mask_k & live & (pid_v == 0),
+                )
         else:
             # Indexed/normalized walks still consume replay K and require the
             # original self-visibility discipline.
-            tl.store(record + (V + offs_k) * stride_replay_dim, k, mask=mask_k & live)
+            if EXACT_TILE:
+                tl.store(record + (V + offs_k) * stride_replay_dim, k, mask=live)
+            else:
+                tl.store(record + (V + offs_k) * stride_replay_dim, k, mask=mask_k & live)
         # Decay remains self-written by every tile: ancestor walks still read it.
         tl.store(record + (V + K) * stride_replay_dim, decay, mask=live)
         if HAS_SNAP:
@@ -571,16 +729,28 @@ def _tree_recover_verify_kernel(
             safe_self = tl.maximum(self_index, 0)
             snap_head_stride = V * K
             snap_row_stride = branches * (num_value_heads * snap_head_stride)
-            tl.store(
-                output_index_ptr
-                + row.to(tl.int64) * snap_row_stride
-                + safe_self.to(tl.int64) * (num_value_heads * snap_head_stride)
-                + head.to(tl.int64) * snap_head_stride
-                + offs_v[:, None] * K
-                + offs_k[None, :],
-                state,
-                mask=mask_state & live & (self_index >= 0),
-            )
+            if EXACT_TILE:
+                tl.store(
+                    output_index_ptr
+                    + row.to(tl.int64) * snap_row_stride
+                    + safe_self.to(tl.int64) * (num_value_heads * snap_head_stride)
+                    + head.to(tl.int64) * snap_head_stride
+                    + offs_v[:, None] * K
+                    + offs_k[None, :],
+                    state,
+                    mask=live & (self_index >= 0),
+                )
+            else:
+                tl.store(
+                    output_index_ptr
+                    + row.to(tl.int64) * snap_row_stride
+                    + safe_self.to(tl.int64) * (num_value_heads * snap_head_stride)
+                    + head.to(tl.int64) * snap_head_stride
+                    + offs_v[:, None] * K
+                    + offs_k[None, :],
+                    state,
+                    mask=mask_state & live & (self_index >= 0),
+                )
         prev_slot = tl.where(live, local_slot, prev_slot)
 
 
@@ -726,6 +896,27 @@ def _tree_recover_commit_kernel(
     )
 
 
+def _exact_tile_enabled() -> bool:
+    """Gate the EXACT_TILE + lazy-root specialization by device family.
+
+    Dropping the always-true boundary masks lowers to unpredicated wide vector
+    accesses, which pays ~20% on Ascend950's regbase pipeline but costs ~3% on
+    910; the persistent-vs-lazy root tile rides the same switch so the legacy
+    path stays byte-identical to the pre-specialization kernel. The env
+    override exists for A/B benches on either machine.
+    """
+    override = os.getenv("RECOVERSSM_EXACT_TILE")
+    if override is not None:
+        return override not in ("0", "false", "")
+    try:
+        from vllm_ascend.device.device_config import get_ascend_device_type
+        from vllm_ascend.device.hardware import AscendDeviceType
+
+        return get_ascend_device_type() == AscendDeviceType.A5
+    except Exception:
+        return False
+
+
 def tree_recoverssm_verify(
     g: torch.Tensor,
     beta: torch.Tensor,
@@ -817,6 +1008,7 @@ def tree_recoverssm_verify(
             raise ValueError("chain_scratch must live on the parent_slots device")
     grid = (v_tiles, hv, rows)
     dummy = query_start_loc
+    exact_tile = (dk % triton.next_power_of_2(dk) == 0) and (dv % block_v == 0) and _exact_tile_enabled()
     _tree_recover_verify_kernel[grid](
         g.reshape(tokens, hv), beta.reshape(tokens, hv),
         q, k, v, checkpoint_state, replay_cache, query_start_loc,
@@ -847,6 +1039,7 @@ def tree_recoverssm_verify(
         HAS_CHAIN=has_chain,
         HAS_SNAP=has_snap,
         DIRECT_K=(not has_indices) and (not use_qk_l2norm_in_kernel),
+        EXACT_TILE=exact_tile,
         num_warps=max(1, int(os.getenv("RECOVERSSM_WARPS", "4"))),
     )
     return out

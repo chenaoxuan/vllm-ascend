@@ -57,6 +57,14 @@ from vllm_ascend.ops.triton.mamba.state_index import gather_ssm_states, scatter_
 from vllm_ascend.ops.triton.spec_decode.tree.recover_ssm import verify_block_v
 from vllm_ascend.ops.triton.spec_decode.tree.visit_order import RECOVERSSM_VISIT_ORDER
 
+# Per-rank GDN state geometries (num_v_heads, head_v_dim, head_k_dim) observed
+# at engine init. The attention metadata builder pre-allocates the RecoverSSM
+# branch-snapshot pool from this registry during its host-side build (before
+# any fx-compiled forward); without it the pool's ~200 MB first allocation
+# executes inside the compiled prefill region and stalls the compiler runtime
+# lock for hundreds of ms during the first admission window.
+_TREE_RECOVER_GEOMETRY: set[tuple[int, int, int]] = set()
+
 # Branch-point snapshots for the verify kernel's jump short-circuit: default
 # on inside the opt-in RecoverSSM path (bitwise-identical outputs, -14% verify
 # time on production topologies); "0" falls back to plain ancestor walks.
@@ -476,6 +484,13 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
     def get_state_shape(
         self,
     ) -> tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...], tuple[int, ...]]:
+        # Engine-init call: record the per-rank GDN geometry so the metadata
+        # builder can pre-size the RecoverSSM snapshot pool (see
+        # gdn_attn_builder._attach_spec_decode_metadata). Pure host-side book
+        # keeping; no allocation and no effect on the flag-off path.
+        _TREE_RECOVER_GEOMETRY.add(
+            (self.num_v_heads, self.head_v_dim, self.head_k_dim)
+        )
         return MambaStateShapeCalculator.gated_delta_net_state_shape(
             self.tp_size,
             self.num_k_heads,

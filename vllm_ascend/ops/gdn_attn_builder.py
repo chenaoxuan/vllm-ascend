@@ -1365,6 +1365,29 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             # One builder-owned callback list: each GDN layer appends its own
             # committer on its first RecoverSSM forward.
             self.tree_recover_committers = []
+            if self.tree_recoverssm and not torch.npu.is_current_stream_capturing():
+                # Pre-allocate the shared branch-snapshot pool here, on the
+                # host-side metadata build that precedes the first compiled
+                # forward. Its ~200 MB first ``torch.zeros`` would otherwise
+                # execute inside an fx-compiled prefill and hold the compiler
+                # runtime lock for hundreds of ms during the first admission
+                # window (measured 0.6-1.5 s stalls, ~= the whole e2e span
+                # difference of the snapshot arm). Geometry comes from the
+                # GDN layers' ``get_state_shape`` registry; an empty registry
+                # or an in-capture build simply falls back to the lazy
+                # in-forward allocation.
+                from vllm_ascend.ops.gdn import _TREE_RECOVER_GEOMETRY
+                from vllm_ascend.ops.triton.spec_decode.tree.recover_ssm import (
+                    get_tree_snapshot_state,
+                )
+
+                snapshot_capacity = (
+                    self.vllm_config.scheduler_config.max_num_seqs
+                )
+                for hv, dv, dk in tuple(_TREE_RECOVER_GEOMETRY):
+                    get_tree_snapshot_state(
+                        snapshot_capacity, hv, dv, dk, tree_state_pages.device
+                    )
         use_upstream_recurrent = False
         if self._USE_COMMON_KERNEL_METADATA and self.speculative_config:
             if getattr(self.speculative_config, "enable_adaptive_verification", False):

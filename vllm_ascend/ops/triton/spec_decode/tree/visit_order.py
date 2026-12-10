@@ -16,10 +16,8 @@ per step (grid = one program per row, one warp):
   the host reference);
 * the preorder sequence is then chased scalar-style (``[1]``-shaped tiles):
   descend to the first child, else take the next sibling, else climb
-  ancestors until one has a next sibling.  The bisheng frontend will not
-  lower vector-indexed gathers inside loops, but scalar-indexed loads in
-  static loops lower fine (same pattern as the verify kernel's walk), and the
-  whole traversal touches memory only O(S) times;
+  ancestors until one has a next sibling.  The traversal uses scalar-indexed
+  loads in static loops and touches memory only O(S) times;
 * slots unreachable from the root (second roots in padded tables) are
   appended at the tail, where the verify kernel's live mask ignores them.
 """
@@ -33,10 +31,8 @@ from vllm.triton_utils import tl, triton
 
 # Single read of the knob shared by the producer (metadata builder, which
 # computes the order) and the consumer (forward pass, which passes it to the
-# verify kernel), so the two can never disagree within a process.  The
-# chain-first order is the default inside the opt-in RecoverSSM path (it beat
-# slot order on every measured end-to-end metric); set the variable to "0" to
-# fall back to slot order.
+# verify kernel), so the two can never disagree within a process.  Set the
+# variable to "0" to fall back to plain slot order.
 RECOVERSSM_VISIT_ORDER = os.getenv("RECOVERSSM_VISIT_ORDER", "1") not in ("0", "false", "")
 
 

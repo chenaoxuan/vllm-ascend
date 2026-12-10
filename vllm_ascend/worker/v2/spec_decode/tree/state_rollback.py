@@ -160,32 +160,20 @@ def _align_tree_mamba_page_size(page_size: int, spec: "MambaSpec", vllm_config: 
     return math.ceil(page_size / alignment_bytes) * alignment_bytes
 
 
-<<<<<<< HEAD
 def widen_mamba_spec_for_tree(spec: "MambaSpec", vllm_config: "VllmConfig", slots: int) -> "MambaSpec":
     """Widen the convolution state layout for tree verification."""
-    validate_tree_state_slots(slots, spec.mamba_type)
-    num_spec = vllm_config.speculative_config.num_speculative_tokens
-=======
-def widen_mamba_spec_for_tree(spec: "MambaSpec", vllm_config: "VllmConfig") -> "MambaSpec":
-    """Reserve recurrent state pages and convolution columns for tree verification."""
-    from vllm_ascend.ascend_config import get_tree_spec_config
+    from vllm_ascend.ascend_config import gdn_recoverssm_enabled
 
-    slots = tree_state_slot_count(vllm_config)
-    if slots is None:
-        return spec
     validate_tree_state_slots(slots, spec.mamba_type)
     num_spec = vllm_config.speculative_config.num_speculative_tokens
-    if getattr(get_tree_spec_config(vllm_config), "gdn_ssm_enabled", False):
-        # Record-based RecoverSSM never reads per-node state pages back, so
-        # its pool keeps a small ring of blocks instead of one per tree node
-        # (RECOVERSSM_STATE_RING_BLOCKS); the kernels' [R, slots] page table
-        # keeps its shape via the builder's column-to-ring mapping.
+    if gdn_recoverssm_enabled(vllm_config):
+        # The record path never reads per-node pages back, so the pool keeps
+        # a small ring instead (baseline: one block per node).
         state_blocks = RECOVERSSM_STATE_RING_BLOCKS - 1
     else:
         state_blocks = slots - 1
     if state_blocks != spec.num_speculative_blocks:
         spec = replace(spec, num_speculative_blocks=state_blocks)
->>>>>>> 65e02c852 (Optimize the verify and commit kernels)
     conv_shape = tuple(spec.shapes[0])
     width = tree_conv_width(spec.mamba_type, conv_shape, num_spec)
     extra_columns = slots - num_spec
@@ -562,6 +550,35 @@ def allocate_tree_verify_plan_buffers(slots: int, rows: int, device: torch.devic
         out_indices=torch.empty(cells, dtype=torch.long, device=device),
         actual_seq_lengths=torch.empty(rows + 1, dtype=torch.int32, device=device),
     )
+
+
+@dataclass
+class TreeRecoverBuffers:
+    """Graph-stable RecoverSSM tree tables owned by one cache group's builder.
+
+    Allocated once at the builder's maximum row capacity; FULL graph replays
+    read these buffers by address, so the tensors are never reallocated.
+    """
+
+    state_pages: torch.Tensor
+    parent_slots: torch.Tensor
+    visit_order: torch.Tensor
+    visit_scratch: torch.Tensor
+    branch_index: torch.Tensor
+    root_state_indices: torch.Tensor
+    row_mask: torch.Tensor
+
+
+@dataclass(frozen=True)
+class TreeRecoverTables:
+    """One step's ``[rows, ...]`` views of the graph-stable tree tables."""
+
+    state_pages: torch.Tensor
+    parent_slots: torch.Tensor
+    visit_order: torch.Tensor
+    branch_index: torch.Tensor
+    root_state_indices: torch.Tensor
+    row_mask: torch.Tensor
 
 
 def compute_tree_verify_plan(

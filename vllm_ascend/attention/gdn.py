@@ -63,7 +63,10 @@ from vllm_ascend.ops.triton.fla.utils import clear_ssm_states
 from vllm_ascend.ops.triton.gdn.gdn_recoverssm_verify import gdn_recoverssm_verify
 from vllm_ascend.ops.triton.mamba.causal_conv1d import causal_conv1d_update_varlen, extract_last_width
 from vllm_ascend.ops.triton.mamba.state_index import gather_ssm_states, scatter_ssm_states_
-from vllm_ascend.ops.triton.spec_decode.tree.recover_ssm import verify_block_v
+from vllm_ascend.ops.triton.spec_decode.tree.recover_ssm import (
+    RECOVERSSM_SNAPSHOT,
+    verify_block_v,
+)
 from vllm_ascend.ops.triton.spec_decode.tree.visit_order import RECOVERSSM_VISIT_ORDER
 
 # Per-rank GDN state geometries (num_v_heads, head_v_dim, head_k_dim) observed
@@ -75,55 +78,15 @@ from vllm_ascend.ops.triton.spec_decode.tree.visit_order import RECOVERSSM_VISIT
 _TREE_RECOVER_GEOMETRY: set[tuple[int, int, int]] = set()
 
 # Branch-point snapshots for the verify kernel's jump short-circuit: default
-# on inside the opt-in RecoverSSM path (bitwise-identical outputs, -14% verify
-# time on production topologies); "0" falls back to plain ancestor walks.
-_RECOVERSSM_BRANCH_SNAPSHOT = os.getenv("RECOVERSSM_BRANCH_SNAPSHOT", "1") not in (
-    "0",
-    "false",
-    "",
-)
+# Single snapshot escape hatch shared with the kernel module:
+# RECOVERSSM_SNAPSHOT=0 disables branch-point snapshots end to end and
+# falls back to plain ancestor walks.
+
 
 if TYPE_CHECKING:
     from vllm_ascend.worker.v2.spec_decode.tree.state_rollback import TreeVerifyPlan
 
 _PACKED_CONV_WEIGHT_NAME = "ascend_conv1d_weight"
-
-_RECOVERSSM_DEBUG_COMMIT = os.getenv("RECOVERSSM_DEBUG_COMMIT", "0") == "1"
-_RECOVERSSM_DEBUG_STEP = 0
-
-
-def _tree_recover_debug_dump(layer, acceptance, current_meta):
-    """Dump the acceptance bookkeeping the commit kernel consumes when armed.
-
-    Enabled with RECOVERSSM_DEBUG_COMMIT=1: prints, for the first steps and
-    the first row, the path/count/page conventions the single-launch commit
-    folds into every layer, so they can be checked against the sampler.
-    """
-    global _RECOVERSSM_DEBUG_STEP
-    if not _RECOVERSSM_DEBUG_COMMIT or _RECOVERSSM_DEBUG_STEP >= 30:
-        return
-    _RECOVERSSM_DEBUG_STEP += 1
-    try:
-        n = int(acceptance.num_sampled[0].item())
-        path = acceptance.path_node_ids[0].cpu().tolist()
-        endpoint = int(acceptance.last_accepted_node_id[0].item())
-        pages = current_meta.tree_state_pages[0].cpu().tolist()
-        root = int(current_meta.tree_root_state_indices[0].item())
-        accepted = min(max(n, 1), len(pages))
-        final_slot = path[accepted - 2] if accepted > 1 else 0
-        replay = layer._tree_recover_replay_cache[: current_meta.tree_state_pages.shape[0]]
-        nonzero = float(replay[0, :, : max(n, 1)].ne(0).float().mean().item())
-        print(
-            f"[recoverssm-commit] step={_RECOVERSSM_DEBUG_STEP} n={n} path={path[:6]} "
-            f"endpoint={endpoint} root_page={root} pages0={pages[:6]} "
-            f"final_slot={final_slot} dst_page={pages[final_slot] if final_slot < len(pages) else -1} "
-            f"expect_dst=pages[{endpoint}]={pages[endpoint] if endpoint < len(pages) else -1} "
-            f"record_nonzero={nonzero:.3f}",
-            flush=True,
-        )
-    except Exception as exc:  # pragma: no cover - debug only
-        print(f"[recoverssm-commit] debug dump failed: {exc}", flush=True)
-
 
 @lru_cache(maxsize=1)
 def _get_fla_gdn_prefill_op():
@@ -1217,7 +1180,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 # consumes its snapshots inside the same launch, so sharing
                 # one pool across layers is race-free on the stream order.
                 snapshots = None
-                if _RECOVERSSM_BRANCH_SNAPSHOT:
+                if RECOVERSSM_SNAPSHOT:
                     snapshots = get_tree_snapshot_state(
                         capacity, hv, dv, dk, ssm_state.device
                     )[:rows]

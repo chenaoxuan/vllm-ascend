@@ -252,17 +252,6 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
         if not for_capture:
             num_accepted_tokens = self.num_accepted_tokens_gpu.new_ones(num_reqs)
             num_accepted_tokens[:real_reqs] = self.num_accepted_tokens_gpu[input_batch.idx_mapping[:real_reqs]]
-            if os.getenv("RECOVERSSM_DEBUG_COMMIT", "0") == "1":
-                try:
-                    print(
-                        f"[recoverssm-prep] real_reqs={real_reqs} num_reqs={num_reqs} "
-                        f"idx={input_batch.idx_mapping[:3].cpu().tolist()} "
-                        f"gpu_slots={self.num_accepted_tokens_gpu[:3].cpu().tolist()} "
-                        f"built={num_accepted_tokens[:3].cpu().tolist()}",
-                        flush=True,
-                    )
-                except Exception:
-                    pass
             draft_counts = np.full(num_reqs, -1, dtype=np.int32)
             if input_batch.num_draft_tokens_per_req is not None:
                 drafts = input_batch.num_draft_tokens_per_req[:real_reqs]
@@ -418,7 +407,6 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
         layers: list[Any] = []
         layer_specs: list[Any] = []
 
-        from vllm_ascend.ops.gdn import _tree_recover_debug_dump
         from vllm_ascend.ops.triton.spec_decode.tree.recover_ssm import (
             _int64_address_table,
             tree_recoverssm_commit,
@@ -439,7 +427,6 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
             return
 
         first_spec = layer_specs[0]
-        _tree_recover_debug_dump(layers[0], acceptance, first_spec)
         checkpoints = [layer.kv_cache[1] for layer in layers]
         replay_caches = [layer._tree_recover_replay_cache for layer in layers]
         tree_state_pages = [spec.tree_state_pages for spec in layer_specs]
@@ -559,10 +546,10 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
         # pure repeated host work.
         with_row_mask = getattr(self, "_tree_recoverssm_row_mask", None)
         if with_row_mask is None:
-            with_row_mask = self._tree_recoverssm_row_mask = bool(
-                getattr(
-                    get_tree_spec_config(self.vllm_config), "gdn_ssm_enabled", False
-                )
+            from vllm_ascend.ascend_config import gdn_recoverssm_enabled
+
+            with_row_mask = self._tree_recoverssm_row_mask = gdn_recoverssm_enabled(
+                self.vllm_config
             )
         metadata.shared_gdn_tree = SharedGDNTreeMetadata.create(
             metadata.tree_parents,

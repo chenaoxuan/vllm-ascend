@@ -1,11 +1,11 @@
 """Opt-in GDN/SSM tree speculative-decoding interface.
 
-This adapter deliberately subclasses the existing DFlash2 tree speculator.
-The normal tree path remains unchanged; enabling
-``tree_spec_config.gdn_ssm_enabled`` only selects this class so the GDN/SSM
-RecoverSSM direct state-page verification path can be measured independently.
-The target-side GDN metadata and Triton recurrent operator are already owned
-by the Mamba hybrid model state and are therefore not duplicated here.
+Subclass of the DFlash2 tree speculator: enabling
+``tree_spec_config.gdn_ssm_enabled`` selects this class, whose verification
+step composes GDN states from per-node replay records instead of
+materializing per-node state pages.  The target-side GDN metadata and Triton
+recurrent operator are owned by the Mamba hybrid model state and are not
+duplicated here.
 """
 
 from __future__ import annotations

@@ -5,8 +5,7 @@ The record kernel's slot scan pays a walk whenever the next slot's parent is
 neither the previous slot (register carry) nor the cached walk parent.  A
 preorder DFS order maximizes carries: it follows parent-child chains to the
 leaf before moving to the next sibling subtree, so the few remaining jumps
-land on shallow branch points.  Production traces put the slot-order scan at
-~156 walk iterations per launch versus ~44 under this order (-72%).
+land on shallow branch points.
 
 Everything derives from the ``[R, S]`` parent-slot table alone, in one launch
 per step (grid = one program per row, one warp):
@@ -29,10 +28,9 @@ import os
 import torch
 from vllm.triton_utils import tl, triton
 
-# Single read of the knob shared by the producer (metadata builder, which
-# computes the order) and the consumer (forward pass, which passes it to the
-# verify kernel), so the two can never disagree within a process.  Set the
-# variable to "0" to fall back to plain slot order.
+# Single read shared by producer (builder) and consumer (verify), so
+# the two can never disagree; "0" falls back to slot order.
+
 RECOVERSSM_VISIT_ORDER = os.getenv("RECOVERSSM_VISIT_ORDER", "1") not in ("0", "false", "")
 
 
@@ -76,13 +74,9 @@ def _tree_visit_order_kernel(
     tl.store(fc_base + offs, first_child, mask=live)
     tl.store(fc_base + S + offs, next_sibling, mask=live)
 
-    # Branch-point table for the verify kernel's snapshot path: a slot with
-    # >=2 live children is jumped back to by every subtree but its first, so
-    # it receives a compact snapshot slot ranked by slot id (capped at
-    # ``branches_cap``; overflow branch points keep -1 and the verify kernel
-    # falls back to the ancestor walk for them).  ``is_child`` is already
-    # materialized above, so this is one extra masked reduction — no extra
-    # launch, and the host never touches the topology.
+    # Branch-point table: slots with >=2 live children get a compact
+    # snapshot rank (capped at ``branches_cap``); overflow keeps -1.  One
+    # masked reduction over the materialized ``is_child`` — no extra launch.
     child_count = tl.sum(tl.where(is_child, 1, 0), axis=1)
     is_branch = (child_count >= 2) & live
     below = (offs[None, :] < offs[:, None]) & is_branch[None, :]
@@ -104,13 +98,9 @@ def _tree_visit_order_kernel(
         fc_cur = tl.load(fc_base + current).to(tl.int32)
         ns_cur = tl.load(ns_base + current).to(tl.int32)
         nxt = tl.where(fc_cur < S, fc_cur, tl.where(ns_cur < S, ns_cur, -1))
-        # Climb ancestors until one has a next sibling.  The loop bound is
-        # dynamic: parents sit at strictly smaller slot ids, so a climb from
-        # slot `current` can take at most current+1 steps — masked-out
-        # iterations contribute exactly zero (climb, once False, stays
-        # False), so truncating them is bit-identical while skipping the
-        # static S-step issue cost that dominates single-launch latency
-        # (this kernel sits on the verify-kernel dependency chain).
+        # Climb ancestors until one has a next sibling; parents sit at
+        # smaller slot ids, so current+1 steps bound the loop.
+
         climb = (fc_cur >= S) & (ns_cur >= S)
         cursor = tl.load(par_row + current, mask=climb, other=-1).to(tl.int32)
         # 0-d scalar loop bound (the frontend only accepts scalar range

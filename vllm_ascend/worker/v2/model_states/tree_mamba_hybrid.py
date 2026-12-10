@@ -64,10 +64,10 @@ class AscendTreeMambaHybridAttnMetadata(MambaHybridAttnMetadata):
 
     tree_parents: torch.Tensor | None = None
     tree_num_nodes: torch.Tensor | None = None
-    # Accepted draft nodes of the *previous* step and its sampled token count,
-    # both ``[num_reqs]``-sized batches. The short conv needs them to rebuild the
-    # committed history from the node the sampler accepted; ``None`` (or
-    # ``num_sampled == 0``) keeps the history the previous op left behind.
+    # Previous step's accepted nodes and sampled count; the short conv
+    # rebuilds its history from the sampler-accepted node.  None keeps the
+    # history the previous op left behind.
+
     tree_prev_path: torch.Tensor | None = None
     tree_prev_num_sampled: torch.Tensor | None = None
     tree_depths: torch.Tensor | None = None
@@ -87,23 +87,17 @@ class AscendTreeMambaHybridAttnMetadata(MambaHybridAttnMetadata):
         if not isinstance(attn_metadata_builder, AscendGDNAttentionMetadataBuilder):
             # Mamba2 / short-conv have no draft-tree state rollback.
             return kwargs
-        # The runner copies the tree layout of the requests it verified; a FULL
-        # graph replays with padded rows, which the builder selects by batch row
-        # as well, so the tables have to cover the padded batch. A padded row
-        # reads as a linear row (``tree_num_nodes == 0``) and owns no token, so
-        # the extra entries are never used as a node.
+        # Tables cover the padded batch a FULL graph replays with; padded
+        # rows read as linear rows and are never used as tree nodes.
         kwargs["tree_parents"] = _pad_batch_rows(self.tree_parents, num_reqs)
         if self.tree_num_nodes is not None:
             kwargs["tree_num_nodes"] = _pad_batch_rows(self.tree_num_nodes, num_reqs)
         if self.tree_prev_path is not None and self.tree_prev_num_sampled is not None:
             kwargs["prev_path_node_ids"] = self.tree_prev_path[:num_reqs]
             kwargs["prev_num_sampled"] = self.tree_prev_num_sampled[:num_reqs]
-        # Every cache group's builder rebuilds the same visit order from the
-        # same per-step parent table; without a shared tree (mixed prefill+
-        # decode steps never get one) a step-scoped stamp carried through
-        # this per-step metadata lets the first group launch the order
-        # kernel and the rest copy its graph-stable buffers.  Only the
-        # RecoverSSM path consumes it, so keep flag-off builds pristine.
+        # A step-scoped stamp on this per-step metadata lets cache groups
+        # share one visit-order computation (first launches, rest copy) even
+        # on mixed steps that never get a shared tree.  RecoverSSM-only.
         if getattr(attn_metadata_builder, "tree_recoverssm", False):
             stamp = getattr(self, "_recoverssm_order_stamp", None)
             if stamp is None:
@@ -395,12 +389,10 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
             self._tree_prev_path[req_index] = 0
 
     def commit_tree_recoverssm(self, acceptance: "TreeAcceptance") -> None:
-        # Commit replay records before advancing the recurrent-state cursor.
-        # Each GDN layer registers itself on its builder-owned committer list.
-        # Deduplicate specs (one per cache group), then fold all layers into a
-        # single launch.  Tree tables are group-owned, so retain the spec for
-        # every layer: the kernel gathers each layer's own page/root/row-table
-        # addresses instead of incorrectly sharing the first group's tables.
+        # Commit replay records before advancing the recurrent-state
+        # cursor: dedupe per-group specs, fold every layer's committer into
+        # one launch with per-layer table addresses.
+
         metadata = getattr(self, "attn_metadata", None)
         values = metadata.values() if isinstance(metadata, dict) else (metadata,)
         seen_specs: set[int] = set()
@@ -540,10 +532,9 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
             if self._gdn_page_pointers is None:
                 self._gdn_page_pointers = GDNTreePagePointers()
             page_batch = GDNTreePageBatch(self._gdn_page_pointers)
-        # Only the RecoverSSM record path consumes the live-tree row mask;
-        # keep the flag-off path free of the extra device op.  Resolved once:
-        # this runs every decode step and the pydantic-backed config read is
-        # pure repeated host work.
+        # Only the RecoverSSM record path consumes the row mask, so it is
+        # computed lazily once per step.
+
         with_row_mask = getattr(self, "_tree_recoverssm_row_mask", None)
         if with_row_mask is None:
             from vllm_ascend.ascend_config import gdn_recoverssm_enabled

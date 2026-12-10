@@ -69,15 +69,10 @@ from vllm_ascend.ops.triton.spec_decode.tree.recover_ssm import (
 )
 from vllm_ascend.ops.triton.spec_decode.tree.visit_order import RECOVERSSM_VISIT_ORDER
 
-# Per-rank GDN state geometries (num_v_heads, head_v_dim, head_k_dim) observed
-# at engine init. The attention metadata builder pre-allocates the RecoverSSM
-# branch-snapshot pool from this registry during its host-side build (before
-# any fx-compiled forward); without it the pool's ~200 MB first allocation
-# executes inside the compiled prefill region and stalls the compiler runtime
-# lock for hundreds of ms during the first admission window.
+# Per-rank GDN state geometries registered at engine init; the builder
+# pre-allocates the snapshot pool from it before the first compiled forward.
 _TREE_RECOVER_GEOMETRY: set[tuple[int, int, int]] = set()
 
-# Branch-point snapshots for the verify kernel's jump short-circuit: default
 # Single snapshot escape hatch shared with the kernel module:
 # RECOVERSSM_SNAPSHOT=0 disables branch-point snapshots end to end and
 # falls back to plain ancestor walks.
@@ -752,11 +747,8 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             # MRV2 profiling may omit the recurrent layers from the metadata.
             return
 
-        # Layerwise KV pool hooks must stay inside the custom op body: the
-        # forward() caller region is traced by Dynamo in fullgraph mode, and
-        # these side effects (thread locks, connector waits) would break the
-        # graph. Waiting here still orders the deferred mamba state copy and
-        # the layer load before conv/attention kernels touch mamba state.
+        # Keep the layerwise KV pool hooks inside the custom op body:
+        # Dynamo fullgraph tracing must not see their locks and waits.
         wait_for_kv_layer_from_connector(self.prefix)
 
         assert isinstance(attn_metadata, dict)
@@ -1109,10 +1101,9 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             init_state_indices = attn_metadata.spec_decode_metadata.init_state_indices
             verify_plan = attn_metadata.spec_decode_metadata.verify_plan
             if tree_recover_enabled:
-                # Opt-in tree RecoverSSM: verify reads the committed checkpoint
-                # read-only and writes one compact FP32 record per tree node;
-                # the accepted root-to-leaf path is composed at commit time, so
-                # no per-node full state page is materialized during verify.
+                # Opt-in tree RecoverSSM: verify writes one compact record per
+                # node (checkpoint pages stay read-only); commit composes the
+                # accepted root-to-leaf path.
                 from vllm_ascend.ops.triton.spec_decode.tree.recover_ssm import (
                     get_tree_snapshot_state,
                     tree_recoverssm_verify,
@@ -1126,20 +1117,9 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 query_start_loc = meta.tree_query_start_loc
                 rows, slots = state_pages.shape
                 hv, dv, dk = value_spec.shape[2], value_spec.shape[3], key_spec.shape[3]
-                # One replay cache shared by every captured row count, sized
-                # up front to the builder's buffer capacity.  Each FULL graph
-                # bakes in the tensor address it was captured with, so a
-                # per-row-count dict would accumulate one FP32 cache per
-                # captured batch size (0.5 MiB x rows x GDN layers — tens of
-                # GiB once max_num_seqs spans all capture sizes).  All graphs
-                # instead bake views of one storage: a view's base pointer
-                # and strides are identical to the parent's, and a graph
-                # captured at ``rows`` only touches rows < ``rows`` (grid
-                # dim 2 is the row index), so narrower replays never collide
-                # with a wider capture's rows.  ``rows`` includes graph
-                # padding, so the tail is intentionally over-sized for live
-                # requests — accepted on this opt-in path to keep the
-                # tensors graph-stable.
+                # One graph-stable replay cache shared by every captured row
+                # count (FULL graphs bake addresses; a graph captured at ``rows``
+                # stays within them).
                 capacity = max(
                     rows, int(getattr(meta, "tree_recover_row_capacity", 0) or 0)
                 )
@@ -1152,12 +1132,9 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     )
                     self._tree_recover_replay_capacity = capacity
                 replay = cache[:rows]
-                # Per-program scratch for the forward ancestor-chain walk
-                # (one int32 slot id per live ancestor, reused every walk).
-                # The (head, value-tile) dims keep slices private: programs
-                # sit at different visit positions and walk different chains.
-                # Sized with the same capacity discipline as the replay
-                # cache, and with the kernel's own BV rule for the tile dim.
+                # Per-program walk scratch (slot ids along the ancestor
+                # chain); the (head, value-tile) dims keep slices private and
+                # the capacity follows the replay cache's discipline.
                 chain = getattr(self, "_tree_recover_chain_scratch", None)
                 if chain is None or capacity > self._tree_recover_chain_capacity:
                     chain = self._tree_recover_chain_scratch = torch.zeros(
@@ -1171,14 +1148,8 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                         device=ssm_state.device,
                     )
                     self._tree_recover_chain_capacity = capacity
-                # Branch-point snapshot pool, shared by every GDN layer and
-                # every captured row count (the module-level cache inside
-                # ``get_tree_snapshot_state`` keys by geometry, so pre-sizing
-                # it to ``capacity`` once means later, narrower views keep the
-                # base pointer FULL graphs baked in — the replay-cache
-                # discipline).  Each layer's verify launch writes and fully
-                # consumes its snapshots inside the same launch, so sharing
-                # one pool across layers is race-free on the stream order.
+                # Snapshot pool shared by layers and capture sizes (geometry-keyed,
+                # pre-sized like the replay cache); each launch consumes what it writes.
                 snapshots = None
                 if RECOVERSSM_SNAPSHOT:
                     snapshots = get_tree_snapshot_state(
@@ -1223,10 +1194,8 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 meta.tree_replay_cache = replay
                 committers = meta.tree_recover_committers
                 if committers is not None:
-                    # FULL graph replay does not execute this Python branch
-                    # again. Register each GDN layer once on its builder-owned
-                    # list; the model-state commit coordinator gathers the
-                    # registered layers and folds every layer's replayed SSM
+                    # Register each GDN layer once on its builder-owned list;
+                    # the commit coordinator folds every layer's replayed SSM
                     # state into the accepted path with a single launch.
                     registered_list = getattr(self, "_tree_recover_committer_list", None)
                     if registered_list is not committers:
@@ -1492,10 +1461,9 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     last_recurrent_state,
                 )
             else:
-                # Under the hybrid KV-cache manager the state cache is a view
-                # over padded physical pages, so ``ssm_state[indices]`` would
-                # first copy the entire cache on NPU. Gather only the selected
-                # rows there; a packed contiguous cache keeps the plain index.
+        # Under the hybrid KV-cache manager the state cache is a full
+        # page-table view, so index by page rather than by request.
+
                 padded_state = ssm_state.stride(0) != ssm_state[0].numel()
                 if padded_state:
                     initial_state = gather_ssm_states(

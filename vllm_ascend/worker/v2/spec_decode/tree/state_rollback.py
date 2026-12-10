@@ -57,15 +57,10 @@ if TYPE_CHECKING:
 GDN_TREE_DIRECT_VERIFY_MAX_SLOTS = 16
 _TREE_KERNEL_BLOCK_SIZE = 128
 
-# State blocks the RecoverSSM record path allocates per request. The record
-# mechanism never reads per-node pages back — verify composes states from
-# replay records and commit writes one accepted-path page — so root (verify
-# read) + checkpoint (commit write) already satisfy it; the third block keeps
-# the row's shared conv page (block 0, owned whole by the conv kernel) outside
-# the SSM rotation. The ``[R, slots]`` state-page table keeps its shape and
-# maps columns onto the ring cyclically; see the builder's
-# ``_select_spec_state_indices`` for why the mechanism's page invariants
-# survive that mapping. The baseline MegaTree path keeps one block per node.
+# State blocks per request on the RecoverSSM path: verify reads the root
+# page and commit writes the accepted-path page, so a small ring suffices
+# (the third keeps the conv page out of the rotation); the baseline keeps
+# one block per node.
 RECOVERSSM_STATE_RING_BLOCKS = 3
 
 
@@ -405,11 +400,9 @@ def compute_tree_conv_rows(
         chain.append(torch.gather(parents, 1, chain[-1].clamp(min=0)))
     chain = torch.stack(chain, dim=2)
 
-    # Token-major packing: the ``p``-th token of the step is node
-    # ``p - start(r)`` of row ``r``. The tables are built on the fixed
-    # ``R * slots`` capacity -- so the result keeps its shape and the cost does
-    # not depend on the widths -- and only the first ``row_widths.sum()`` rows
-    # hold windows the layer reads.
+    # Token-major packing: token p of the step sits at the packed offset
+    # of its request's cell range.
+
     starts = torch.cumsum(row_widths, dim=0) - row_widths
     ends = starts + row_widths
     positions = torch.arange(rows * slots, device=device)

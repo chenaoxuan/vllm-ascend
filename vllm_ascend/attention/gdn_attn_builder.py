@@ -1396,7 +1396,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                 # Pre-allocate the snapshot pool before the first compiled forward
                 # (an fx-compiled first allocation would hold the compiler lock);
                 # geometry from the GDN registry, lazy fallback for empty/in-capture.
-                from vllm_ascend.ops.gdn import _TREE_RECOVER_GEOMETRY
+                from vllm_ascend.attention.gdn import _TREE_RECOVER_GEOMETRY
                 from vllm_ascend.ops.triton.spec_decode.tree.recover_ssm import (
                     get_tree_snapshot_state,
                 )

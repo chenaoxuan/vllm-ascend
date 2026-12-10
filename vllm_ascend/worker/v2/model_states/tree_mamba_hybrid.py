@@ -101,7 +101,7 @@ class AscendTreeMambaHybridAttnMetadata(MambaHybridAttnMetadata):
         if getattr(attn_metadata_builder, "tree_recoverssm", False):
             stamp = getattr(self, "_recoverssm_order_stamp", None)
             if stamp is None:
-                from vllm_ascend.ops.gdn_attn_builder import _StepOrderStamp
+                from vllm_ascend.attention.gdn_attn_builder import _StepOrderStamp
 
                 stamp = self._recoverssm_order_stamp = _StepOrderStamp()
             kwargs["tree_order_stamp"] = stamp

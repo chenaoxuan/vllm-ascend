@@ -15,6 +15,7 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 
+import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -238,6 +239,17 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
         if not for_capture:
             num_accepted_tokens = self.num_accepted_tokens_gpu.new_ones(num_reqs)
             num_accepted_tokens[:real_reqs] = self.num_accepted_tokens_gpu[input_batch.idx_mapping[:real_reqs]]
+            if os.getenv("RECOVERSSM_DEBUG_COMMIT", "0") == "1":
+                try:
+                    print(
+                        f"[recoverssm-prep] real_reqs={real_reqs} num_reqs={num_reqs} "
+                        f"idx={input_batch.idx_mapping[:3].cpu().tolist()} "
+                        f"gpu_slots={self.num_accepted_tokens_gpu[:3].cpu().tolist()} "
+                        f"built={num_accepted_tokens[:3].cpu().tolist()}",
+                        flush=True,
+                    )
+                except Exception:
+                    pass
             draft_counts = np.full(num_reqs, -1, dtype=np.int32)
             if input_batch.num_draft_tokens_per_req is not None:
                 drafts = input_batch.num_draft_tokens_per_req[:real_reqs]
@@ -380,6 +392,27 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
         if self._tree_prev_path is not None:
             self._tree_prev_path[req_index] = 0
 
+    def commit_tree_recoverssm(self, acceptance: "TreeAcceptance") -> None:
+        # Commit replay records before advancing the recurrent-state cursor.
+        # Callbacks receive the current step's spec metadata so graph replays
+        # of any captured batch size read fresh tree tables. Several metadata
+        # entries share one builder-owned committer list (one per cache group),
+        # so deduplicate by spec identity to fire every layer's committer
+        # exactly once per step; the commit is idempotent, but a repeated
+        # launch wastes ~6 ms per decode step under FULL graphs.
+        metadata = getattr(self, "attn_metadata", None)
+        values = metadata.values() if isinstance(metadata, dict) else (metadata,)
+        seen_specs: set[int] = set()
+        for attn in values:
+            spec = getattr(attn, "spec_decode_metadata", None)
+            if spec is None or not getattr(spec, "tree_recoverssm", False):
+                continue
+            if id(spec) in seen_specs:
+                continue
+            seen_specs.add(id(spec))
+            for callback in tuple(getattr(spec, "tree_recover_committers", ()) or ()):
+                callback(acceptance, spec)
+
     def _tree_buffers(self, device) -> tuple[torch.Tensor, torch.Tensor]:
         """Per-request storage of the previous step's accepted draft path.
 
@@ -443,6 +476,7 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
         from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionMetadataBuilder
         from vllm_ascend.ops.triton.spec_decode.tree.gdn_tree_pages import GDNTreePageBatch, GDNTreePagePointers
         from vllm_ascend.worker.v2.spec_decode.tree.state_rollback import SharedGDNTreeMetadata
+        from vllm_ascend.ascend_config import get_tree_spec_config
 
         conv_width = None
         for cache_group in attn_groups:
@@ -468,6 +502,17 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
             if self._gdn_page_pointers is None:
                 self._gdn_page_pointers = GDNTreePagePointers()
             page_batch = GDNTreePageBatch(self._gdn_page_pointers)
+        # Only the RecoverSSM record path consumes the live-tree row mask;
+        # keep the flag-off path free of the extra device op.  Resolved once:
+        # this runs every decode step and the pydantic-backed config read is
+        # pure repeated host work.
+        with_row_mask = getattr(self, "_tree_recoverssm_row_mask", None)
+        if with_row_mask is None:
+            with_row_mask = self._tree_recoverssm_row_mask = bool(
+                getattr(
+                    get_tree_spec_config(self.vllm_config), "gdn_ssm_enabled", False
+                )
+            )
         metadata.shared_gdn_tree = SharedGDNTreeMetadata.create(
             metadata.tree_parents,
             metadata.tree_num_nodes,
@@ -479,4 +524,5 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
             request_id=request_id,
             use_fused_topology=not self.vllm_config.scheduler_config.async_scheduling,
             page_batch=page_batch,
+            with_row_mask=with_row_mask,
         )

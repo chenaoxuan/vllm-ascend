@@ -57,6 +57,17 @@ if TYPE_CHECKING:
 GDN_TREE_DIRECT_VERIFY_MAX_SLOTS = 16
 _TREE_KERNEL_BLOCK_SIZE = 128
 
+# State blocks the RecoverSSM record path allocates per request. The record
+# mechanism never reads per-node pages back — verify composes states from
+# replay records and commit writes one accepted-path page — so root (verify
+# read) + checkpoint (commit write) already satisfy it; the third block keeps
+# the row's shared conv page (block 0, owned whole by the conv kernel) outside
+# the SSM rotation. The ``[R, slots]`` state-page table keeps its shape and
+# maps columns onto the ring cyclically; see the builder's
+# ``_select_spec_state_indices`` for why the mechanism's page invariants
+# survive that mapping. The baseline MegaTree path keeps one block per node.
+RECOVERSSM_STATE_RING_BLOCKS = 3
+
 
 def tree_state_slot_count(vllm_config) -> int | None:
     """Number of GDN state slots needed per request.
@@ -149,10 +160,32 @@ def _align_tree_mamba_page_size(page_size: int, spec: "MambaSpec", vllm_config: 
     return math.ceil(page_size / alignment_bytes) * alignment_bytes
 
 
+<<<<<<< HEAD
 def widen_mamba_spec_for_tree(spec: "MambaSpec", vllm_config: "VllmConfig", slots: int) -> "MambaSpec":
     """Widen the convolution state layout for tree verification."""
     validate_tree_state_slots(slots, spec.mamba_type)
     num_spec = vllm_config.speculative_config.num_speculative_tokens
+=======
+def widen_mamba_spec_for_tree(spec: "MambaSpec", vllm_config: "VllmConfig") -> "MambaSpec":
+    """Reserve recurrent state pages and convolution columns for tree verification."""
+    from vllm_ascend.ascend_config import get_tree_spec_config
+
+    slots = tree_state_slot_count(vllm_config)
+    if slots is None:
+        return spec
+    validate_tree_state_slots(slots, spec.mamba_type)
+    num_spec = vllm_config.speculative_config.num_speculative_tokens
+    if getattr(get_tree_spec_config(vllm_config), "gdn_ssm_enabled", False):
+        # Record-based RecoverSSM never reads per-node state pages back, so
+        # its pool keeps a small ring of blocks instead of one per tree node
+        # (RECOVERSSM_STATE_RING_BLOCKS); the kernels' [R, slots] page table
+        # keeps its shape via the builder's column-to-ring mapping.
+        state_blocks = RECOVERSSM_STATE_RING_BLOCKS - 1
+    else:
+        state_blocks = slots - 1
+    if state_blocks != spec.num_speculative_blocks:
+        spec = replace(spec, num_speculative_blocks=state_blocks)
+>>>>>>> 65e02c852 (Optimize the verify and commit kernels)
     conv_shape = tuple(spec.shapes[0])
     width = tree_conv_width(spec.mamba_type, conv_shape, num_spec)
     extra_columns = slots - num_spec

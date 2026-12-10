@@ -63,7 +63,25 @@ from vllm_ascend.ops.triton.fla.utils import clear_ssm_states
 from vllm_ascend.ops.triton.gdn.gdn_recoverssm_verify import gdn_recoverssm_verify
 from vllm_ascend.ops.triton.mamba.causal_conv1d import causal_conv1d_update_varlen, extract_last_width
 from vllm_ascend.ops.triton.mamba.state_index import gather_ssm_states, scatter_ssm_states_
+from vllm_ascend.ops.triton.spec_decode.tree.recover_ssm import verify_block_v
 from vllm_ascend.ops.triton.spec_decode.tree.visit_order import RECOVERSSM_VISIT_ORDER
+
+# Per-rank GDN state geometries (num_v_heads, head_v_dim, head_k_dim) observed
+# at engine init. The attention metadata builder pre-allocates the RecoverSSM
+# branch-snapshot pool from this registry during its host-side build (before
+# any fx-compiled forward); without it the pool's ~200 MB first allocation
+# executes inside the compiled prefill region and stalls the compiler runtime
+# lock for hundreds of ms during the first admission window.
+_TREE_RECOVER_GEOMETRY: set[tuple[int, int, int]] = set()
+
+# Branch-point snapshots for the verify kernel's jump short-circuit: default
+# on inside the opt-in RecoverSSM path (bitwise-identical outputs, -14% verify
+# time on production topologies); "0" falls back to plain ancestor walks.
+_RECOVERSSM_BRANCH_SNAPSHOT = os.getenv("RECOVERSSM_BRANCH_SNAPSHOT", "1") not in (
+    "0",
+    "false",
+    "",
+)
 
 if TYPE_CHECKING:
     from vllm_ascend.worker.v2.spec_decode.tree.state_rollback import TreeVerifyPlan
@@ -74,48 +92,37 @@ _RECOVERSSM_DEBUG_COMMIT = os.getenv("RECOVERSSM_DEBUG_COMMIT", "0") == "1"
 _RECOVERSSM_DEBUG_STEP = 0
 
 
-def _tree_recover_debug_commit(layer, commit_fn, ssm_state, acceptance, current_meta):
-    """Commit wrapper that dumps the acceptance bookkeeping when armed.
+def _tree_recover_debug_dump(layer, acceptance, current_meta):
+    """Dump the acceptance bookkeeping the commit kernel consumes when armed.
 
     Enabled with RECOVERSSM_DEBUG_COMMIT=1: prints, for the first steps and
-    the first row, the quantities the commit kernel consumes, so the
-    path/count/page conventions can be checked against the sampler.
+    the first row, the path/count/page conventions the single-launch commit
+    folds into every layer, so they can be checked against the sampler.
     """
     global _RECOVERSSM_DEBUG_STEP
-    if _RECOVERSSM_DEBUG_COMMIT and _RECOVERSSM_DEBUG_STEP < 30:
-        _RECOVERSSM_DEBUG_STEP += 1
-        try:
-            n = int(acceptance.num_sampled[0].item())
-            path = acceptance.path_node_ids[0].cpu().tolist()
-            endpoint = int(acceptance.last_accepted_node_id[0].item())
-            pages = current_meta.tree_state_pages[0].cpu().tolist()
-            root = int(current_meta.tree_root_state_indices[0].item())
-            accepted = min(max(n, 1), len(pages))
-            final_slot = path[accepted - 2] if accepted > 1 else 0
-            replay = layer._tree_recover_replay_caches[current_meta.tree_state_pages.shape[0]]
-            nonzero = float(replay[0, :, : max(n, 1)].ne(0).float().mean().item())
-            print(
-                f"[recoverssm-commit] step={_RECOVERSSM_DEBUG_STEP} n={n} path={path[:6]} "
-                f"endpoint={endpoint} root_page={root} pages0={pages[:6]} "
-                f"final_slot={final_slot} dst_page={pages[final_slot] if final_slot < len(pages) else -1} "
-                f"expect_dst=pages[{endpoint}]={pages[endpoint] if endpoint < len(pages) else -1} "
-                f"record_nonzero={nonzero:.3f}",
-                flush=True,
-            )
-        except Exception as exc:  # pragma: no cover - debug only
-            print(f"[recoverssm-commit] debug dump failed: {exc}", flush=True)
-    return commit_fn(
-        checkpoint_state=ssm_state,
-        replay_cache=layer._tree_recover_replay_caches[current_meta.tree_state_pages.shape[0]],
-        state_pages=current_meta.tree_state_pages,
-        root_state_indices=current_meta.tree_root_state_indices,
-        path_node_ids=acceptance.path_node_ids,
-        # num_sampled = matched children + the final bonus/replacement token,
-        # and the recurrent records are root + matched children: the bonus
-        # token becomes next step's root, so the counts coincide.
-        accepted_records=acceptance.num_sampled.to(torch.int32),
-        tree_rows=current_meta.tree_row_mask,
-    )
+    if not _RECOVERSSM_DEBUG_COMMIT or _RECOVERSSM_DEBUG_STEP >= 30:
+        return
+    _RECOVERSSM_DEBUG_STEP += 1
+    try:
+        n = int(acceptance.num_sampled[0].item())
+        path = acceptance.path_node_ids[0].cpu().tolist()
+        endpoint = int(acceptance.last_accepted_node_id[0].item())
+        pages = current_meta.tree_state_pages[0].cpu().tolist()
+        root = int(current_meta.tree_root_state_indices[0].item())
+        accepted = min(max(n, 1), len(pages))
+        final_slot = path[accepted - 2] if accepted > 1 else 0
+        replay = layer._tree_recover_replay_cache[: current_meta.tree_state_pages.shape[0]]
+        nonzero = float(replay[0, :, : max(n, 1)].ne(0).float().mean().item())
+        print(
+            f"[recoverssm-commit] step={_RECOVERSSM_DEBUG_STEP} n={n} path={path[:6]} "
+            f"endpoint={endpoint} root_page={root} pages0={pages[:6]} "
+            f"final_slot={final_slot} dst_page={pages[final_slot] if final_slot < len(pages) else -1} "
+            f"expect_dst=pages[{endpoint}]={pages[endpoint] if endpoint < len(pages) else -1} "
+            f"record_nonzero={nonzero:.3f}",
+            flush=True,
+        )
+    except Exception as exc:  # pragma: no cover - debug only
+        print(f"[recoverssm-commit] debug dump failed: {exc}", flush=True)
 
 
 @lru_cache(maxsize=1)
@@ -619,6 +626,11 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
     def get_state_shape(
         self,
     ) -> tuple[tuple[int, ...], ...]:
+        # Engine-init call: record the per-rank GDN geometry so the metadata
+        # builder can pre-size the RecoverSSM snapshot pool.
+        _TREE_RECOVER_GEOMETRY.add(
+            (self.num_v_heads, self.head_v_dim, self.head_k_dim)
+        )
         shapes = MambaStateShapeCalculator.gated_delta_net_state_shape(
             self.tp_size,
             self.num_k_heads,
@@ -1139,8 +1151,9 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 # the accepted root-to-leaf path is composed at commit time, so
                 # no per-node full state page is materialized during verify.
                 from vllm_ascend.ops.triton.spec_decode.tree.recover_ssm import (
-                    tree_recoverssm_commit,
+                    get_tree_snapshot_state,
                     tree_recoverssm_verify,
+                    tree_snapshot_branches,
                 )
 
                 meta = attn_metadata.spec_decode_metadata
@@ -1150,23 +1163,64 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 query_start_loc = meta.tree_query_start_loc
                 rows, slots = state_pages.shape
                 hv, dv, dk = value_spec.shape[2], value_spec.shape[3], key_spec.shape[3]
-                # One replay cache per captured row count: each FULL graph
-                # bakes in the tensor it was captured with, so caches must
-                # never be resized in place of a live capture.  ``rows``
-                # includes graph padding, so the caches are intentionally
-                # over-sized for live requests — accepted on this opt-in
-                # path to keep the tensors graph-stable.
-                caches = getattr(self, "_tree_recover_replay_caches", None)
-                if caches is None:
-                    caches = self._tree_recover_replay_caches = {}
-                replay = caches.get(rows)
-                if replay is None:
-                    replay = torch.zeros(
-                        (rows, hv, slots, dv + dk + 1),
+                # One replay cache shared by every captured row count, sized
+                # up front to the builder's buffer capacity.  Each FULL graph
+                # bakes in the tensor address it was captured with, so a
+                # per-row-count dict would accumulate one FP32 cache per
+                # captured batch size (0.5 MiB x rows x GDN layers — tens of
+                # GiB once max_num_seqs spans all capture sizes).  All graphs
+                # instead bake views of one storage: a view's base pointer
+                # and strides are identical to the parent's, and a graph
+                # captured at ``rows`` only touches rows < ``rows`` (grid
+                # dim 2 is the row index), so narrower replays never collide
+                # with a wider capture's rows.  ``rows`` includes graph
+                # padding, so the tail is intentionally over-sized for live
+                # requests — accepted on this opt-in path to keep the
+                # tensors graph-stable.
+                capacity = max(
+                    rows, int(getattr(meta, "tree_recover_row_capacity", 0) or 0)
+                )
+                cache = getattr(self, "_tree_recover_replay_cache", None)
+                if cache is None or capacity > self._tree_recover_replay_capacity:
+                    cache = self._tree_recover_replay_cache = torch.zeros(
+                        (capacity, hv, slots, dv + dk + 1),
                         dtype=torch.float32,
                         device=ssm_state.device,
                     )
-                    caches[rows] = replay
+                    self._tree_recover_replay_capacity = capacity
+                replay = cache[:rows]
+                # Per-program scratch for the forward ancestor-chain walk
+                # (one int32 slot id per live ancestor, reused every walk).
+                # The (head, value-tile) dims keep slices private: programs
+                # sit at different visit positions and walk different chains.
+                # Sized with the same capacity discipline as the replay
+                # cache, and with the kernel's own BV rule for the tile dim.
+                chain = getattr(self, "_tree_recover_chain_scratch", None)
+                if chain is None or capacity > self._tree_recover_chain_capacity:
+                    chain = self._tree_recover_chain_scratch = torch.zeros(
+                        (
+                            capacity,
+                            hv,
+                            (dv + verify_block_v(dv) - 1) // verify_block_v(dv),
+                            slots,
+                        ),
+                        dtype=torch.int32,
+                        device=ssm_state.device,
+                    )
+                    self._tree_recover_chain_capacity = capacity
+                # Branch-point snapshot pool, shared by every GDN layer and
+                # every captured row count (the module-level cache inside
+                # ``get_tree_snapshot_state`` keys by geometry, so pre-sizing
+                # it to ``capacity`` once means later, narrower views keep the
+                # base pointer FULL graphs baked in — the replay-cache
+                # discipline).  Each layer's verify launch writes and fully
+                # consumes its snapshots inside the same launch, so sharing
+                # one pool across layers is race-free on the stream order.
+                snapshots = None
+                if _RECOVERSSM_BRANCH_SNAPSHOT:
+                    snapshots = get_tree_snapshot_state(
+                        capacity, hv, dv, dk, ssm_state.device
+                    )[:rows]
                 # Consume the host-side fused gating exactly like the baseline
                 # recurrent paths: FP32 log-decay g and fused sigmoid beta, so
                 # the record kernel performs no softplus/sigmoid of its own.
@@ -1193,6 +1247,13 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                         if RECOVERSSM_VISIT_ORDER
                         else None
                     ),
+                    branch_index=(
+                        getattr(meta, "tree_branch_index", None)
+                        if snapshots is not None
+                        else None
+                    ),
+                    snapshot_state=snapshots,
+                    chain_scratch=chain[:rows],
                     scale=key_spec.shape[-1] ** -0.5,
                     use_qk_l2norm_in_kernel=recover_qk_norm_in_kernel,
                 ).unsqueeze(0)
@@ -1200,23 +1261,13 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 committers = meta.tree_recover_committers
                 if committers is not None:
                     # FULL graph replay does not execute this Python branch
-                    # again. Register once per attention layer for this
-                    # builder-owned list, so every GDN layer commits its own
-                    # replayed SSM state. The callback reads the *current*
-                    # step's metadata (passed by the model state) and this
-                    # layer's cache for that step's row count, so replays of
-                    # any captured batch size commit from fresh tables.
+                    # again. Register each GDN layer once on its builder-owned
+                    # list; the model-state commit coordinator gathers the
+                    # registered layers and folds every layer's replayed SSM
+                    # state into the accepted path with a single launch.
                     registered_list = getattr(self, "_tree_recover_committer_list", None)
                     if registered_list is not committers:
-                        committers.append(
-                            lambda acceptance, current_meta, _layer=self, _state=ssm_state: _tree_recover_debug_commit(
-                                _layer,
-                                tree_recoverssm_commit,
-                                _state,
-                                acceptance,
-                                current_meta,
-                            )
-                        )
+                        committers.append(self)
                         self._tree_recover_committer_list = committers
             elif verify_plan is not None:
                 core_attn_out_spec = _verify_gdn_tree_indexed(

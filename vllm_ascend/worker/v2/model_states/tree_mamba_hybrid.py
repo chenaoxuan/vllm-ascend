@@ -98,6 +98,19 @@ class AscendTreeMambaHybridAttnMetadata(MambaHybridAttnMetadata):
         if self.tree_prev_path is not None and self.tree_prev_num_sampled is not None:
             kwargs["prev_path_node_ids"] = self.tree_prev_path[:num_reqs]
             kwargs["prev_num_sampled"] = self.tree_prev_num_sampled[:num_reqs]
+        # Every cache group's builder rebuilds the same visit order from the
+        # same per-step parent table; without a shared tree (mixed prefill+
+        # decode steps never get one) a step-scoped stamp carried through
+        # this per-step metadata lets the first group launch the order
+        # kernel and the rest copy its graph-stable buffers.  Only the
+        # RecoverSSM path consumes it, so keep flag-off builds pristine.
+        if getattr(attn_metadata_builder, "tree_recoverssm", False):
+            stamp = getattr(self, "_recoverssm_order_stamp", None)
+            if stamp is None:
+                from vllm_ascend.ops.gdn_attn_builder import _StepOrderStamp
+
+                stamp = self._recoverssm_order_stamp = _StepOrderStamp()
+            kwargs["tree_order_stamp"] = stamp
         tree = self.shared_gdn_tree
         if (
             tree is not None
@@ -394,15 +407,23 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
 
     def commit_tree_recoverssm(self, acceptance: "TreeAcceptance") -> None:
         # Commit replay records before advancing the recurrent-state cursor.
-        # Callbacks receive the current step's spec metadata so graph replays
-        # of any captured batch size read fresh tree tables. Several metadata
-        # entries share one builder-owned committer list (one per cache group),
-        # so deduplicate by spec identity to fire every layer's committer
-        # exactly once per step; the commit is idempotent, but a repeated
-        # launch wastes ~6 ms per decode step under FULL graphs.
+        # Each GDN layer registers itself on its builder-owned committer list.
+        # Deduplicate specs (one per cache group), then fold all layers into a
+        # single launch.  Tree tables are group-owned, so retain the spec for
+        # every layer: the kernel gathers each layer's own page/root/row-table
+        # addresses instead of incorrectly sharing the first group's tables.
         metadata = getattr(self, "attn_metadata", None)
         values = metadata.values() if isinstance(metadata, dict) else (metadata,)
         seen_specs: set[int] = set()
+        layers: list[Any] = []
+        layer_specs: list[Any] = []
+
+        from vllm_ascend.ops.gdn import _tree_recover_debug_dump
+        from vllm_ascend.ops.triton.spec_decode.tree.recover_ssm import (
+            _int64_address_table,
+            tree_recoverssm_commit,
+        )
+
         for attn in values:
             spec = getattr(attn, "spec_decode_metadata", None)
             if spec is None or not getattr(spec, "tree_recoverssm", False):
@@ -410,8 +431,38 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
             if id(spec) in seen_specs:
                 continue
             seen_specs.add(id(spec))
-            for callback in tuple(getattr(spec, "tree_recover_committers", ()) or ()):
-                callback(acceptance, spec)
+            for layer in tuple(getattr(spec, "tree_recover_committers", ()) or ()):
+                if layer not in layers:
+                    layers.append(layer)
+                    layer_specs.append(spec)
+        if not layers:
+            return
+
+        first_spec = layer_specs[0]
+        _tree_recover_debug_dump(layers[0], acceptance, first_spec)
+        checkpoints = [layer.kv_cache[1] for layer in layers]
+        replay_caches = [layer._tree_recover_replay_cache for layer in layers]
+        tree_state_pages = [spec.tree_state_pages for spec in layer_specs]
+        tree_root_indices = [spec.tree_root_state_indices for spec in layer_specs]
+        tree_row_masks = [spec.tree_row_mask for spec in layer_specs]
+        tree_recoverssm_commit(
+            checkpoint_state=checkpoints[0],
+            replay_cache=replay_caches[0],
+            state_pages=first_spec.tree_state_pages,
+            root_state_indices=first_spec.tree_root_state_indices,
+            path_node_ids=acceptance.path_node_ids,
+            # num_sampled = matched children + the final bonus/replacement
+            # token, and the recurrent records are root + matched children:
+            # the bonus token becomes next step's root, so the counts coincide.
+            accepted_records=acceptance.num_sampled.to(torch.int32),
+            tree_rows=first_spec.tree_row_mask,
+            state_base_addrs=_int64_address_table(checkpoints),
+            state_block_strides=_int64_address_table(checkpoints, stride0=True),
+            replay_base_addrs=_int64_address_table(replay_caches),
+            state_page_base_addrs=_int64_address_table(tree_state_pages),
+            root_index_base_addrs=_int64_address_table(tree_root_indices),
+            tree_row_base_addrs=_int64_address_table(tree_row_masks),
+        )
 
     def _tree_buffers(self, device) -> tuple[torch.Tensor, torch.Tensor]:
         """Per-request storage of the previous step's accepted draft path.

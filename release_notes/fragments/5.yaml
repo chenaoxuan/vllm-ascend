@@ -1,5 +1,5 @@
-pr: 99999
+pr: 5
 entries:
   - category: feature
     text: Added opt-in RecoverSSM tree verification for GDN hybrid targets (tree_spec_config.gdn_ssm_enabled); the tree scan writes one compact FP32 replay record per tree node and composes only the accepted root-to-leaf path at commit time, leaving the default verification path unchanged.
-    hardware: [A2]
+    hardware: [A3]

@@ -1614,7 +1614,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         token_count = metadata.spec_token_indx.numel()
         assert metadata.non_spec_token_indx.numel() == 0
         materialize_cached_gdn_decode(
-            metadata.spec_state_indices_tensor,
+            self._map_state_page_columns(metadata.spec_state_indices_tensor),
             metadata.spec_query_start_loc,
             metadata.num_accepted_tokens,
             metadata.spec_token_indx,

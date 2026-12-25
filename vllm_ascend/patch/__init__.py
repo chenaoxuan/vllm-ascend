@@ -842,6 +842,8 @@
 #       Replace ops.* with the internal implementation of vllm-ascend.
 #       Consume returned RoPE keys for both in-place and out-of-place NPU backends,
 #       using a key-only call to avoid cloning the entire context buffer.
+#       Local HiDraft keeps normalized keys before RoPE and rotates them
+#       at compact positions on read. Other drafts still rotate on write.
 #       When the paired vLLM revision provides LiLiCorr, bind its decoder factory to the
 #       Ascend DFlash2 layer while retaining the upstream LiLiCorr head and weight loader.
 #       This binding is applied once per worker before model construction;

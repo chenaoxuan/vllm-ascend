@@ -15,6 +15,7 @@
 
 from copy import copy
 from dataclasses import dataclass, replace
+from importlib.metadata import PackageNotFoundError, version
 
 import torch
 from vllm.config import VllmConfig, get_current_vllm_config_or_none
@@ -437,6 +438,15 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         device: torch.device,
     ):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        # This A2 wheel only accepts flattened state indices. Use the existing
+        # strided vLLM recurrent path to retain checkpoints on short queries.
+        try:
+            self._legacy_dflash_gdn = (
+                getattr(getattr(vllm_config, "speculative_config", None), "method", None) == "dflash"
+                and version("flash-linear-attention-npu-a2") == "26.10.0+feature"
+            )
+        except PackageNotFoundError:
+            self._legacy_dflash_gdn = False
         context = getattr(vllm_config.compilation_config, "static_forward_context", {}) or {}
         self._ascend_gdn_checkpoints = (
             bool(layer_names)
@@ -669,7 +679,9 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
 
         use_upstream_recurrent = False
         if self._USE_COMMON_KERNEL_METADATA and self.speculative_config:
-            if getattr(self.speculative_config, "enable_adaptive_verification", False):
+            if getattr(self.speculative_config, "enable_adaptive_verification", False) or getattr(
+                self, "_legacy_dflash_gdn", False
+            ):
                 # Variable query lengths must retain the previous accepted
                 # state offset on every supported adaptive backend.
                 use_upstream_recurrent = True

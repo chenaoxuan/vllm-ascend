@@ -41,6 +41,7 @@ from vllm_ascend.ops.vocab_parallel_embedding import (
     gather_lm_head_outputs,
 )
 from vllm_ascend.utils import get_rotation_path
+from vllm_ascend.worker.v2.spec_decode.hidraft import HiDraftModelMixin
 
 _MAX_EXACT_FP32_TOKEN_ID = 1 << 24
 
@@ -409,7 +410,7 @@ class DFlash2Qwen3MLAModel(DFlash2Qwen3Model):
         store_mla_draft_context_kv(self.layers, self.hidden_norm(context_states), cos, sin, context_slot_mapping)
 
 
-class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
+class DFlash2Qwen3ForCausalLM(HiDraftModelMixin, DFlashQwen3ForCausalLM):
     # vLLM #52816 likewise routes the draft model through this class factory.
     model_cls = DFlash2Qwen3Model
 

@@ -45,6 +45,7 @@ from vllm_ascend.worker.v2.attn_utils import (
     build_attn_metadata_wrapper,
 )
 from vllm_ascend.worker.v2.spec_decode.dflash.speculator import (
+    HiDraftSpeculatorMixin,
     detect_draft_attn_architecture,
     install_ascend_dflash_input_preparation,
 )
@@ -56,7 +57,7 @@ from vllm_ascend.worker.v2.spec_decode.pcp_utils import (
 )
 
 
-class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
+class AscendDSparkSpeculator(HiDraftSpeculatorMixin, LmheadTPDraftSamplingMixin, DSparkSpeculator):
     # Cache builder metadata for FIA parameter updates during UpdatableGraph replay.
     draft_graph_replay_metadata: dict[str, Any] | None = None
 
@@ -270,6 +271,8 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
                 self.attn_groups, inspect_mla_builders=vllm_version_is("0.34.0") or not self.context_kv_only
             )
             install_ascend_dflash_input_preparation()
+            if self.hidraft is not None:
+                self.hidraft.bind(self)
 
     def _prepare_draft_dcp_metadata_inputs(self, num_reqs: int, num_reqs_padded: int) -> torch.Tensor | None:
         needs_host_lengths = not self.use_flashmla if self.attn_architecture == "MLA" else self.use_dcp
@@ -376,6 +379,13 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
             elif num_speculative_tokens == 0:
                 num_speculative_tokens = None
         self.draft_graph_replay_metadata = None
+        if self.hidraft is not None:
+            if dummy_run or not input_batch.num_reqs:
+                self.hidraft.idle(input_batch.num_tokens)
+            else:
+                self.hidraft.prepare(
+                    input_batch, num_rejected, self.block_tables.input_block_tables, query=num_speculative_tokens != 0
+                )
         return super().propose(
             input_batch,
             attn_metadata,

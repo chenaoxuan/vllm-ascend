@@ -11,6 +11,7 @@ import numpy as np
 import torch
 from vllm.config import VllmConfig, get_layers_from_vllm_config
 from vllm.config.compilation import CUDAGraphMode
+from vllm.distributed import get_tp_group
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
@@ -18,7 +19,7 @@ from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.spec_decode.dflash import speculator as dflash_speculator
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 
-from vllm_ascend.ascend_config import draft_config_context
+from vllm_ascend.ascend_config import draft_config_context, get_ascend_config
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionState
 from vllm_ascend.attention.context_parallel.mla_cp import AscendMlaDCPImpl
 from vllm_ascend.attention.flashmla import FlashMLAMetadataBuilder
@@ -28,6 +29,7 @@ from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.aclgraph_utils import _get_graph_update_backend
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata_factory, build_attn_metadata_wrapper
 from vllm_ascend.worker.v2.spec_decode.draft_metadata import prepare_draft_fia_lengths, update_draft_attn_metadata
+from vllm_ascend.worker.v2.spec_decode.hidraft import HiDraft
 from vllm_ascend.worker.v2.spec_decode.lmhead_tp_utils import LmheadTPDraftSamplingMixin
 from vllm_ascend.worker.v2.spec_decode.pcp_utils import prepare_replicated_draft_profile_inputs
 
@@ -114,7 +116,29 @@ def _prepare_dflash_inputs_with_block_stride(
     )
 
 
-class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
+class HiDraftSpeculatorMixin:
+    """Own per-worker selector state for the DFlash2 and DSpark proposal paths."""
+
+    hidraft: HiDraft | None = None
+    vllm_config: VllmConfig
+    model: torch.nn.Module
+
+    def load_model(self, target_model: torch.nn.Module) -> None:
+        super().load_model(target_model)  # type: ignore[misc]
+        if (self.vllm_config.additional_config or {}).get("hidraft_config"):
+            config = get_ascend_config().hidraft_config
+            if config.enabled:
+                self.hidraft = HiDraft(self, target_model, config, get_tp_group())
+                self.hidraft.retain_history(self.model)
+
+    def shutdown(self) -> None:
+        if self.hidraft is not None:
+            self.hidraft.unbind(self)
+            self.hidraft = None
+        super().shutdown()  # type: ignore[misc]
+
+
+class AscendDFlashSpeculator(HiDraftSpeculatorMixin, LmheadTPDraftSamplingMixin, DFlashSpeculator):
     # Cache builder metadata for FIA parameter updates during UpdatableGraph replay.
     draft_graph_replay_metadata: dict[str, Any] | None = None
 
@@ -327,6 +351,8 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
         self.attn_architecture, self.use_flashmla, self.use_a3_mla_sink = detect_draft_attn_architecture(
             self.attn_groups, inspect_mla_builders=inspect_mla_builders
         )
+        if self.hidraft is not None:
+            self.hidraft.bind(self)
 
     def propose(
         self,
@@ -365,6 +391,10 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
                 input_batch, last_hidden_states, aux_hidden_states, self.input_buffers
             )
         self.draft_graph_replay_metadata = None
+        if self.hidraft is not None and not dummy_run and input_batch.num_reqs:
+            self.hidraft.prepare(
+                input_batch, num_rejected, self.block_tables.input_block_tables, query=num_speculative_tokens != 0
+            )
         return super().propose(
             input_batch,
             attn_metadata,

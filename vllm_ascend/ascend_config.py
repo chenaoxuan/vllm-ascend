@@ -663,6 +663,63 @@ class ExpertOffloadConfig:
         return self
 
 
+@config(config=ConfigDict(frozen=True, extra="forbid"))
+class HiDraftConfig:
+    """Target-guided local 2K window selection for GQA DSpark and DFlash2."""
+
+    enabled: bool = False
+    target_layer: int | None = Field(default=None, ge=0)
+    source: Literal["gqa", "dsa", "recent"] = "gqa"
+    index_topk: int | None = Field(default=None, gt=0)
+    index_compression: int = Field(default=1, ge=1)
+    index_weights: bool = False
+
+    def validate(self, vc: VllmConfig) -> None:
+        spec = vc.speculative_config
+        if spec is None or spec.draft_model_config is None:
+            raise ValueError("HiDraft requires a loaded DSpark or DFlash2 draft configuration")
+        target = vc.model_config.hf_text_config
+        draft = spec.draft_model_config.hf_config
+        architecture = {"dspark": "Qwen3DSparkModel", "dflash": "DFlash2DraftModel"}.get(spec.method)
+        if (
+            not architecture
+            or architecture not in (draft.architectures or ())
+            or (getattr(draft, "dflash_config", None) or {}).get("attention_mode") == "mla"
+        ):
+            raise ValueError("HiDraft requires a GQA Qwen3DSparkModel or DFlash2DraftModel draft")
+        if self.source == "gqa" and target.model_type not in ("qwen3", "qwen3_5_text"):
+            raise ValueError("HiDraft GQA scoring requires a Qwen3 target. Select the dsa source for an Indexer.")
+        if self.source == "dsa":
+            if self.target_layer is None or self.index_topk is None:
+                raise ValueError("HiDraft DSA requires an explicit target_layer and index_topk")
+            if 64 % self.index_compression:
+                raise ValueError("DSA index_compression must divide the 64-token page")
+        elif self.index_topk is not None or self.index_compression != 1 or self.index_weights:
+            raise ValueError("HiDraft Indexer options require source=dsa")
+        if self.target_layer is not None and self.target_layer >= target.num_hidden_layers:
+            raise ValueError("HiDraft target_layer is outside the target model")
+        if (getattr(draft, "rope_parameters", None) or {}).get("rope_type", "default") not in ("default", "yarn"):
+            raise ValueError("HiDraft requires standard RoPE or YaRN on the draft")
+        parallel = vc.parallel_config
+        if (
+            parallel.prefill_context_parallel_size != 1
+            or (self.source != "dsa" and parallel.decode_context_parallel_size != 1)
+            or parallel.pipeline_parallel_size != 1
+            or spec.draft_decode_context_parallel_size != 1
+        ):
+            raise ValueError("HiDraft requires a replicated draft, no PCP/PP and target DCP only for DSA")
+        if parallel.data_parallel_size != 1 and (self.source != "dsa" or spec.method != "dspark"):
+            raise ValueError("HiDraft supports DP only for DSA targets with a local DSpark draft")
+        if vc.cache_config.enable_prefix_caching or vc.kv_transfer_config is not None:
+            raise ValueError("HiDraft requires local prefill without prefix caching or KV transfer")
+        if self.source == "gqa" and (
+            vc.cache_config.cache_dtype not in ("auto", "bfloat16", "float16") or vc.model_config.quantization
+        ):
+            raise ValueError("HiDraft Q/K scoring requires unquantized Qwen3 KV")
+        if spec.prefill_context_kv_only or spec.enable_adaptive_verification:
+            raise ValueError("HiDraft needs fixed-width speculative verification")
+
+
 @config
 class AscendConfig:
     """Configuration Object for additional_config from vllm.configs.
@@ -900,6 +957,7 @@ class AscendConfig:
     ascend_warmup_config: AscendWarmupConfig = dataclasses.field(default_factory=AscendWarmupConfig)
     eplb_config: EplbConfig = dataclasses.field(default_factory=EplbConfig)
     rejection_sampler_config: RejectionSamplerConfig = dataclasses.field(default_factory=RejectionSamplerConfig)
+    hidraft_config: HiDraftConfig = dataclasses.field(default_factory=HiDraftConfig)
     rl_config: RlConfig = dataclasses.field(default_factory=RlConfig)
     quantized_all_reduce_config: QuantizedAllReduceConfig = dataclasses.field(default_factory=QuantizedAllReduceConfig)
 
@@ -967,6 +1025,12 @@ class AscendConfig:
         from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
 
         vc = vllm_config
+        if self.hidraft_config.enabled and not is_draft_config_context():
+            if vc.kv_transfer_config is not None:
+                raise ValueError("HiDraft uses local pre-RoPE draft keys and cannot be combined with KV transfer")
+            if vc.speculative_config is None or vc.speculative_config.method not in ("dspark", "dflash"):
+                raise ValueError("HiDraft requires DSpark or DFlash2")
+            self.hidraft_config.validate(vc)
         validate_expert_offload_config(self.expert_offload_config, vc, self)
         shared_config = self.shared_engram
         offload_config = shared_config if isinstance(shared_config, EngramOffloadConfig) else None

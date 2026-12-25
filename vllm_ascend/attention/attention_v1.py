@@ -17,7 +17,7 @@
 
 from dataclasses import dataclass, field, replace
 from enum import Enum
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch_npu
@@ -68,6 +68,10 @@ from vllm_ascend.core.kv_cache_compat import (
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
+
+if TYPE_CHECKING:
+    from vllm_ascend.worker.v2.spec_decode.hidraft import HiDraft
+    from vllm_ascend.worker.v2.spec_decode.hidraft_sources import GQAPageSource
 
 # default max value of sliding window size
 SWA_INT_MAX = 2147483647
@@ -590,6 +594,10 @@ class PAParamProvider:
 
 
 class AscendAttentionBackendImpl(AttentionImpl):
+    # Bound only on one target layer and on its paired DSpark draft.
+    hidraft: "HiDraft | None" = None
+    hidraft_queries: "GQAPageSource | None" = None
+
     def __init__(
         self,
         num_heads: int,
@@ -1480,6 +1488,14 @@ class AscendAttentionBackendImpl(AttentionImpl):
         num_tokens = query.shape[0]
         if attn_metadata is None:
             return output.fill_(0)
+
+        # Dispatch inside the attention op so compiled and eager paths see
+        # the same per-worker binding, even if profiling preceded KV setup.
+        if self.hidraft_queries is not None:
+            self.hidraft_queries.capture(query)
+        if self.hidraft is not None:
+            output.copy_(self.hidraft.attend(layer, query, key, value))
+            return output
 
         # Initialize key_cache and value_cache from kv_cache if not already set.
         # This is needed for DecodeOnly mode where key/value are None but we still

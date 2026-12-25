@@ -74,6 +74,21 @@ class AscendBlockTables(BlockTables):
             device=self.device,
         )
 
+    def gather_block_tables(
+        self,
+        idx_mapping: torch.Tensor,
+        num_reqs_padded: int,
+        out: tuple[torch.Tensor, ...] | None = None,
+        out_ptrs: torch.Tensor | None = None,
+        num_computed_tokens: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, ...]:
+        # FULL mixed prefill may request one extra FIA row at max_num_reqs.
+        # Only the metadata builder owns that row. It pads a missing zero
+        # block table there, after gathering into the persistent allocation.
+        if out is None:
+            num_reqs_padded = min(self.max_num_reqs, num_reqs_padded)
+        return super().gather_block_tables(idx_mapping, num_reqs_padded, out, out_ptrs, num_computed_tokens)
+
     def compute_slot_mappings(
         self,
         idx_mapping: torch.Tensor,

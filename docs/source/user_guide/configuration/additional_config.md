@@ -73,6 +73,7 @@ The following table lists additional configuration options available in vLLM Asc
 | `enable_pcp_o_proj_weight_sharding` | bool | `True` | Whether PCP shards O-projection weights across the PCP group. This option controls SFA-PCP `o_proj` and DSA-PCP two-stage O-projection (`wo_a`/`wo_b`). If the weight method or PCP partition does not support sharding, the option is disabled with a warning. Set it to `false` at server startup to disable sharding. Other attention backends do not use this option. |
 | `enable_pcp_embedding_lmhead_weight_sharding` | bool | `True` | Whether PCP shards embedding and LM Head weights across PCP ranks inside each TP shard. This option is enabled by default, takes effect when PCP size is greater than 1, and is incompatible with batch-sharded sampling (`enable_batch_sharded_sampling`) and fine-grained TP for these modules. |
 | `rejection_sampler_config`          | dict | `{}`    | Configures entropy verification for speculative decoding. |
+| `hidraft_config`                    | dict | `{}`    | Selects 2K of local GQA draft history using a target layer. Disabled by default. See [HiDraft](#hidraft_config). |
 | `multistream_dsv4_dsa_overlap`      | bool | `True`  | Whether to enable DSA multi-stream overlap for DeepSeek V4. For PCP batches with global prefill, this option controls overlap of local Q projection with global cache preparation on nonempty query shards. Set it to `false` to run these operations serially.  |
 | `engram_config` | dict | `None` | Engram storage options with an optional `embedded_pool` or `standalone_pool`. Without either pool, preserve the existing local storage path. See <a href="#engram_config">engram_config</a>. |
 | `rl_config`                        | dict | `{}`    | One-click RL mode configuration. See <a href="#rl_config">rl_config</a> for all fields, the two deployment modes, usage examples, and the migration guide. |
@@ -81,6 +82,38 @@ The following table lists additional configuration options available in vLLM Asc
 | `npu_op_timeout_seconds`            | int  | `60`    | NPU operator execution timeout in seconds. Must be at least `1`. Derives `HCCL_EXEC_TIMEOUT=T` and `HCCL_EVENT_TIMEOUT=T+1`; only applies with `--enable-fault-tolerance`. See the [HCCL_EVENT_TIMEOUT reference](https://www.hiascend.com/document/detail/zh/Pytorch/latest/apiref/ENV/docs/zh/api/environment_variable/collective_communication/HCCL_EVENT_TIMEOUT.md). |
 
 The details of each configuration option are as follows:
+
+<span id="hidraft_config"></span>**HiDraft**
+
+Enable with `{"hidraft_config":{"enabled":true,"source":"gqa"}}` in
+`additional_config`. The V2 DSpark and DFlash2 paths support a non-causal,
+unquantized GQA draft with a 2048-token window or full attention. The draft
+keeps the full local history to allow later selection. Each query attends
+to the compact 2048-token band including the current position. The target
+keeps its own attention, positions and KV layout.
+
+| Option | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `enabled` | bool | `false` | Enables target-guided draft history selection. |
+| `source` | str | `"gqa"` | `gqa` uses Qwen target attention mass, `dsa` uses logical Indexer IDs and `recent` is a diagnostic control. |
+| `target_layer` | int | `null` | Zero-based target layer. Defaults to the middle full-attention layer for GQA. Required for DSA. |
+| `index_topk` | int | `null` | Number of IDs per Indexer row. Required for DSA. |
+| `index_compression` | int | `1` | Tokens per complete logical Indexer row. Must divide 64. |
+| `index_weights` | bool | `false` | Requires a model adapter providing nonnegative attention mass along with the IDs. |
+
+For example, a target with a shared SFA Indexer at layer 3 returning 2048 IDs
+can use `{"enabled":true,"source":"dsa","target_layer":3,"index_topk":2048}`.
+Select the layer and width for the actual checkpoint. The native SFA hook
+uses logical positions before DCP remapping. A custom target may implement
+`register_hidraft_indexer(layer, capture)` returning a zero-argument detach
+callback. Call `capture(logical_ids, weights=None)` on the target stream
+in input order, including graph capture. IDs must have shape `[T,K]` or
+`[T,1,K]`, with distinct global positions per query, negative padding and
+int32 or int64 dtype. All tensors must reside on the target device.
+
+Use local prefill with prefix caching and KV transfer disabled. Require
+PCP, PP and draft DCP of 1, and fixed-width speculative verification.
+Target DCP requires the DSA source. DP requires DSA with DSpark.
 
 <span id="expert_offload_config"></span>**expert_offload_config**
 

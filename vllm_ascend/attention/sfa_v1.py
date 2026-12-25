@@ -900,6 +900,8 @@ class AscendSFAImpl(MLAAttentionImpl):
 
     # SFA consumes top-k indices itself and has no native dense-MHA entrypoint.
     is_sparse: ClassVar[bool] = True
+    # Optional local DSpark consumer. Set on the selected layer only.
+    hidraft_indexer: Any = None
     supports_dense_mha_prefill: bool = False
 
     # ``W_UV``/``W_UK_T`` are injected during ``process_weights_after_loading``
@@ -2337,6 +2339,11 @@ class AscendSFAImpl(MLAAttentionImpl):
             topk_indices = self._get_indexcache_topk_indices(topk_num_tokens)
         else:
             raise RuntimeError(f"skip_topk is False but indexer is None. layer_name={self.layer_name}.")
+
+        # Capture fresh or shared IDs before DCP/residency translation. The
+        # consumer resolves the Indexer's global or owner-local convention.
+        if has_local_query and self.hidraft_indexer is not None:
+            self.hidraft_indexer.capture(topk_indices)
 
         # Notify for every layer that wrote the cache, not just indexer layers:
         # by this point all of the layer's KV (main + indexer) has been

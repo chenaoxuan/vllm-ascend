@@ -354,7 +354,7 @@ def using_paged_attention(runtime_shape: int | None, vllm_config: VllmConfig, he
 
 
 def requires_contiguous_pa_kv_cache(layer, vllm_config: VllmConfig, spec: FullAttentionSpec) -> bool:
-    """Require contiguous K/V only for unpadded ordinary Attention layers eligible for PA."""
+    """Select contiguous K/V for PA or standalone Qwen3 HND FIA on A2."""
     # Import lazily to avoid a circular dependency with attention_v1.
     from vllm_ascend.attention.attention_v1 import AscendAttentionBackendImpl
 
@@ -364,7 +364,17 @@ def requires_contiguous_pa_kv_cache(layer, vllm_config: VllmConfig, spec: FullAt
         and impl.sliding_window is None
         and getattr(vllm_config.model_config, "runner_type", None) != "pooling"
         and spec.page_size_bytes == spec.real_page_size_bytes
-        and using_paged_attention(None, vllm_config, spec.head_size)
+        and (
+            using_paged_attention(None, vllm_config, spec.head_size)
+            or (
+                # A2 FIA rejects non-contiguous 4-D GQA planes (561103).
+                # Select split K/V at allocation, without copying at decode.
+                getattr(getattr(vllm_config.model_config, "hf_text_config", None), "model_type", None) == "qwen3"
+                and getattr(vllm_config, "kv_transfer_config", None) is None
+                and get_ascend_device_type() == AscendDeviceType.A2
+                and impl.use_bnsd_kv_cache
+            )
+        )
     )
 
 

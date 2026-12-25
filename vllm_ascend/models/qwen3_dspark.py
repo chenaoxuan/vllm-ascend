@@ -3,9 +3,10 @@ from vllm.config import VllmConfig
 from vllm.model_executor.models.qwen3_dspark import Qwen3DSparkForCausalLM
 
 from vllm_ascend.models.quarot_utils import align_draft_weights
+from vllm_ascend.worker.v2.spec_decode.hidraft import HiDraftModelMixin
 
 
-class AscendQwen3DSparkForCausalLM(Qwen3DSparkForCausalLM):
+class AscendQwen3DSparkForCausalLM(HiDraftModelMixin, Qwen3DSparkForCausalLM):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__(vllm_config=vllm_config, prefix=prefix)
 

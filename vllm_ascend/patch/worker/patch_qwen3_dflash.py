@@ -74,8 +74,11 @@ def precompute_and_store_context_kv(
     # Ascend RoPE can return a new tensor (e.g. the non-Triton path).
     # Consume its result rather than relying on an in-place update.
     all_k_flat = all_k_normed.view(L * num_ctx, kv)
-    positions_repeated = context_positions.repeat(L)
-    all_k_flat, _ = self.layers[0].self_attn.rotary_emb(positions_repeated, all_k_flat, None)
+    # A local HiDraft reader applies RoPE exactly once after page selection.
+    # Rotating at zero here is not an identity for scaled YaRN tables.
+    if not getattr(self, "hidraft_raw_keys", False):
+        positions_repeated = context_positions.repeat(L)
+        all_k_flat, _ = self.layers[0].self_attn.rotary_emb(positions_repeated, all_k_flat, None)
 
     if context_slot_mapping is None:
         return

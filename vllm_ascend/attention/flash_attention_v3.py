@@ -4,7 +4,7 @@
 """Dense Ascend attention using flash-attention-npu's device-side FA3 tiling."""
 
 from dataclasses import dataclass, field
-from typing import ClassVar
+from typing import TYPE_CHECKING, ClassVar
 
 import torch
 import vllm.envs as envs_vllm
@@ -38,6 +38,10 @@ from vllm_ascend.attention.utils import (
 )
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
+
+if TYPE_CHECKING:
+    from vllm_ascend.worker.v2.spec_decode.hidraft import HiDraft
+    from vllm_ascend.worker.v2.spec_decode.hidraft_sources import GQAPageSource
 
 
 def _get_window_size(sliding_window: int | None, causal: bool) -> tuple[int, int]:
@@ -358,6 +362,8 @@ class AscendFlashAttentionMetadataBuilder(AttentionMetadataBuilder[AscendFlashAt
 
 class AscendFlashAttentionImpl(AttentionImpl[AscendFlashAttentionMetadata]):
     supports_pcp: ClassVar[bool] = True
+    hidraft: "HiDraft | None" = None
+    hidraft_queries: "GQAPageSource | None" = None
 
     def __init__(
         self,
@@ -454,6 +460,12 @@ class AscendFlashAttentionImpl(AttentionImpl[AscendFlashAttentionMetadata]):
         # Both runners can profile the model before attention metadata exists.
         if attn_metadata is None:
             return output.fill_(0)
+        if self.hidraft_queries is not None:
+            self.hidraft_queries.capture(query)
+        if self.hidraft is not None:
+            assert key is not None and value is not None
+            output.copy_(self.hidraft.attend(layer, query, key, value))
+            return output
         if key is not None and value is not None:
             slot_mapping = attn_metadata.slot_mapping
             if attn_metadata.uses_pcp_sharded_layout:

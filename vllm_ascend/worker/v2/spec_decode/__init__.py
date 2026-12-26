@@ -77,7 +77,18 @@ def init_speculator(
         if "DFlash2DraftModel" in speculative_config.draft_model_config.architectures:
             from vllm_ascend.ascend_config import get_tree_spec_config
 
-            if get_tree_spec_config(vllm_config) is not None:
+            tree_cfg = get_tree_spec_config(vllm_config)
+            if tree_cfg is not None:
+                if getattr(tree_cfg, "gdn_ssm_enabled", False):
+                    from vllm.logger import init_logger
+                    from vllm_ascend.worker.v2.spec_decode.tree.gdn_ssm_speculator import (
+                        AscendGdnSsmTreeSpeculator,
+                    )
+
+                    init_logger(__name__).info(
+                        "Selecting AscendGdnSsmTreeSpeculator: tree_spec_config.gdn_ssm_enabled=true"
+                    )
+                    return AscendGdnSsmTreeSpeculator(vllm_config, device)
                 from vllm_ascend.worker.v2.spec_decode.tree.speculator import AscendDFlash2TreeSpeculator
 
                 return AscendDFlash2TreeSpeculator(vllm_config, device)

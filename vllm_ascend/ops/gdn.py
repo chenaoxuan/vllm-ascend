@@ -848,7 +848,38 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             actual_seq_lengths = attn_metadata.spec_decode_metadata.actual_seq_lengths
             init_state_indices = attn_metadata.spec_decode_metadata.init_state_indices
             verify_plan = attn_metadata.spec_decode_metadata.verify_plan
-            if verify_plan is not None:
+            tree_recover_enabled = bool(
+                getattr(attn_metadata.spec_decode_metadata, "tree_recoverssm", False)
+                and init_state_indices is not None
+            )
+            if tree_recover_enabled:
+                # Opt-in tree RecoverSSM: the direct state-page kernel consumes
+                # the graph-stable normal tree state tables. ``parent_slots``
+                # is intentionally a table of parent *page IDs* here; this
+                # removes the dynamic slot-to-page gather from FULL graph
+                # replay while preserving the same recurrence math.
+                from vllm_ascend.ops.triton.spec_decode.tree.recover_ssm import (
+                    tree_recoverssm_verify,
+                )
+
+                meta = attn_metadata.spec_decode_metadata
+                core_attn_out_spec = tree_recoverssm_verify(
+                    self.A_log,
+                    g_spec,
+                    beta_spec,
+                    self.dt_bias,
+                    query_spec.squeeze(0),
+                    key_spec.squeeze(0),
+                    value_spec.squeeze(0),
+                    checkpoint_state=ssm_state,
+                    state_pages=spec_state_indices_tensor,
+                    query_start_loc=meta.tree_query_start_loc,
+                    root_state_indices=init_state_indices[:, 0],
+                    parent_slots=init_state_indices,
+                    scale=key_spec.shape[-1] ** -0.5,
+                    use_qk_l2norm_in_kernel=False,
+                ).unsqueeze(0)
+            elif verify_plan is not None:
                 core_attn_out_spec = _verify_gdn_tree_indexed(
                     query_spec,
                     key_spec,

@@ -24,9 +24,6 @@ import regex as re
 import requests
 
 COUNTERS = ("num_drafts", "num_draft_tokens", "num_accepted_tokens")
-# Keep the HTTP client runnable without a local vLLM Ascend installation.
-GLM_TREE_BUDGETS = (3, 7, 15, 31, 63)
-GLM_CANDIDATE_SIZE = 16
 
 
 def client():
@@ -298,20 +295,20 @@ def main():
     parser.add_argument("--model", default="glm53-tree")
     parser.add_argument("--inputs", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--concurrency", type=int, nargs="+", choices=[1, 2, 4, 8], default=[1, 2, 4, 8])
-    parser.add_argument(
-        "--budget", type=int, choices=GLM_TREE_BUDGETS, default=15, help="Server tree budget (default 15)"
-    )
+    parser.add_argument("--concurrency", type=int, nargs="+", default=[1, 2, 4, 8])
+    parser.add_argument("--budget", type=int, default=15, help="Server tree budget (default 15)")
     parser.add_argument("--draft-depth", type=int, help="Server draft depth (default min(budget, 15))")
     parser.add_argument("--limit", type=int, default=100)
     parser.add_argument("--cap", type=int, default=8192)
     args = parser.parse_args()
+    if not 1 <= args.budget <= 128:
+        parser.error("--budget must be between 1 and 128")
+    if min(args.concurrency) < 1:
+        parser.error("--concurrency must be positive")
     if args.draft_depth is None:
         args.draft_depth = min(args.budget, 15)
     if not 1 <= args.draft_depth <= args.budget:
         parser.error("--draft-depth must be between 1 and --budget")
-    if args.draft_depth == 1 and args.budget > GLM_CANDIDATE_SIZE:
-        parser.error(f"--draft-depth must be at least 2 when --budget is above {GLM_CANDIDATE_SIZE}")
     args.output.mkdir(exist_ok=True, parents=True)
     questions = json.loads(args.inputs.read_bytes())[: args.limit]
     if [q["i"] for q in questions] != list(range(args.limit)) or args.limit < max(2, max(args.concurrency)):

@@ -73,7 +73,6 @@ The following table lists additional configuration options available in vLLM Asc
 | `enable_pcp_o_proj_weight_sharding` | bool | `True` | Whether PCP shards O-projection weights across the PCP group. This option controls SFA-PCP `o_proj` and DSA-PCP two-stage O-projection (`wo_a`/`wo_b`). If the weight method or PCP partition does not support sharding, the option is disabled with a warning. Set it to `false` at server startup to disable sharding. Other attention backends do not use this option. |
 | `enable_pcp_embedding_lmhead_weight_sharding` | bool | `True` | Whether PCP shards embedding and LM Head weights across PCP ranks inside each TP shard. This option is enabled by default, takes effect when PCP size is greater than 1, and is incompatible with batch-sharded sampling (`enable_batch_sharded_sampling`) and fine-grained TP for these modules. |
 | `rejection_sampler_config`          | dict | `{}`    | Configures entropy verification for speculative decoding. |
-| `dflash2_draft_lm_head` | string | Omitted | Original unrotated BF16 `lm_head.weight` safetensors file for [linear GLM DFlash2](#glm-53-dsa). Mutually exclusive with `tree_spec_config`. |
 | `tree_spec_config`                  | dict | Omitted | Enables [DFlash2 MegaTree](#experimental-megatree-decoding) with a per-request draft node budget. |
 | `multistream_dsv4_dsa_overlap`      | bool | `True`  | Whether to enable DSA multi-stream overlap for DeepSeek V4. For PCP batches with global prefill, this option controls overlap of local Q projection with global cache preparation on nonempty query shards. Set it to `false` to run these operations serially.  |
 | `engram_config` | dict | `None` | Engram storage options with an optional `embedded_pool` or `standalone_pool`. Without either pool, preserve the existing local storage path. See <a href="#engram_config">engram_config</a>. |
@@ -639,53 +638,39 @@ Use FA3 with custom mask support and a single pipeline stage without context par
 
 [GLM-5.3 DSA on Ascend 950](../../tutorials/models/GLM5.2.md#glm53-tree) supports
 DFlash2 MegaTree with Model Runner V2. Set `method` to `"dflash"`.
-Choose a fixed draft depth (`num_speculative_tokens`) no greater than the
-tree budget. Budgets 31 and 63 need at least two levels because the root
-has only 16 candidate children. Omit `tree_spec_config` to keep the standard path.
+Set `num_speculative_tokens` to the draft depth. The shared tree scheduler
+uses the node budget for target verification. Omitting `tree_spec_config`
+keeps linear DFlash2.
 
-| Field in `tree_spec_config` | Type | Default | Supported value |
+| Field in `tree_spec_config` | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `budget` | integer | Required | 3, 7, 15, 31 or 63 non-root nodes per request |
-| `candidate_size` | integer | 16 | 16 candidate tokens per position |
-| `draft_lm_head` | string | Required | A local safetensors file with the original BF16 `lm_head.weight` |
+| `budget` | integer | Draft depth | 1–128 non-root nodes, at least the draft depth |
+| `candidate_size` | integer | 64 | Candidates per draft position. Set 16 to reproduce the earlier GLM candidate count. |
+| `draft_lm_head` | string | Omitted | Local safetensors file containing the original BF16 `lm_head.weight` for a ModelSlim QuaRot target |
 
-Use a ModelSlim QuaRot GLM-5.3 checkpoint with BF16 activations, an FP8
-Top-2048 indexer, a matching DFlash2 draft, and the original unrotated BF16
-`lm_head.weight`. The file must contain the unmodified projection before
-folding the target's final normalization. Set TP8, synchronous scheduling,
-128-token pages and at most eight sequences. Size `--max-model-len` for
-the prompt and generated tokens together, within the model's supported
-context and the available KV cache. Long prompts use chunked prefill.
-Set `--attention_config.indexer_kv_dtype fp8` explicitly. The tree path
-requires FP8 at startup and rejects `auto`. Rebuild the Ascend custom
-operators with the plugin to enable the tree-specific sparse attention mode.
+Use BF16 activations, a Top-2048 indexer with explicit
+`--attention_config.indexer_kv_dtype fp8`, 128-token pages and contiguous
+rank-256 BF16 transition codebooks. Disable prefix caching and KV transfer.
+Pipeline and context parallel sizes must be 1. Choose tensor parallelism and
+concurrency according to the checkpoint, operator support and device capacity.
+
+For ModelSlim targets with the final normalization folded into the head,
+supply the original unrotated projection from the same revision. Otherwise
+the standard DFlash2 loader handles the draft weights.
 
 ```json
 {
   "tree_spec_config": {
-    "budget": 15,
-    "candidate_size": 16,
+    "budget": 32,
     "draft_lm_head": "/models/glm53/head.safetensors"
   }
 }
 ```
 
-Use contiguous rank-256 BF16 transition codebooks. The root and the
-configured draft nodes occupy `budget + 1` target rows. Each draft position
-contributes 16 candidates. All requests use the unscaled draft logits
-and transition scores. Proposal generation is deterministic for fixed
-hidden states. Only the target samples at positive temperature. The tree
-uses neither shared draft noise nor offline calibration.
-Different temperatures may share a batch. Disable prefix caching and KV
-transfer. Pipeline and context parallel sizes must be 1.
-
-To run the linear DFlash2 candidate walk with the same original projection,
-omit `tree_spec_config` and set `dflash2_draft_lm_head` to the same file.
-Use pipeline parallel size 1 for this option. Keep `method=dflash` and
-`num_speculative_tokens=15` for a W16 comparison. Only the draft head
-loading changes. The linear chain keeps its original verifier, target logits
-gather, graph capture sizes and sampling options. Omitting both keys preserves
-the default loader for existing configurations.
+A budget of 32 uses 33 target rows including the root. A single draft
+level can provide at most `candidate_size` children. Increase the depth
+when the budget exceeds that count. Only the target samples at positive
+temperature. Different temperatures may share a batch.
 
 ### Sampling
 
@@ -693,6 +678,4 @@ MegaTree supports greedy decoding (`temperature=0`) and temperature sampling.
 For a positive temperature, set `top_k` to 0 or -1, `top_p` to 1 and `min_p`
 to 0. The verifier follows the branch matching each target token. Output
 logprobs, structured outputs and sampling penalties are unsupported.
-Tree engines reject custom logits processors configured on the model or
-discovered through the `vllm.logits_processors` entry point. These sampling
-restrictions apply only to the engine that enables MegaTree.
+Use the standard MegaTree sampling path without custom logits processors.

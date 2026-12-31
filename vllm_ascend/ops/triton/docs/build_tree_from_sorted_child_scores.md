@@ -28,7 +28,7 @@
 ## Origin and Differences
 
 The [DFlash2](build_dflash2_tree.md) best-first expansion stage merges ranked child rows on the device.
-During target input preparation, [AscendSpecTreeInputs.apply](../../../worker/v2/spec_decode/tree_utils/tree.py) uses the parent table to compute logical positions and the branch visibility required by GLM DSA.
+During target input preparation, [AscendSpecTreeInputs.apply](../../../worker/v2/spec_decode/tree_utils/tree.py) computes logical positions and supplies the parent table to both attention backends.
 
 ## Test Cases
 

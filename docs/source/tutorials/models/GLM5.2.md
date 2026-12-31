@@ -6346,9 +6346,9 @@ Select the tab that matches your deployment hardware.
 
 ### 5.3 GLM-5.3 DFlash2 MegaTree {: #glm53-tree }
 
-For GLM-5.3 W4A8C8 on one Ascend 950 TP8 node, use Model Runner V2
+This example uses GLM-5.3 W4A8C8 on one Ascend 950 TP8 node and Model Runner V2
 with the [GLM tree configuration](../../user_guide/configuration/additional_config.md#glm-53-dsa).
-The checkpoint needs ModelSlim's global QuaRot matrix. Provide the original
+For this ModelSlim checkpoint with global QuaRot and a folded head, provide the original
 unrotated BF16 `lm_head.weight` from the same target revision as a separate
 safetensors file of shape `[154880,6144]`. The draft must have rank-256
 BF16 transition codebooks and use GLM-5.3's target layers and tokenizer.
@@ -6371,9 +6371,11 @@ vllm serve /models/GLM-5.3-W4A8C8-from-MXFP8 \
     --per-request-spec-decode-metrics summary
 ```
 
-The example uses a 16,384-token context. Set the verification budget once
-at startup. Keep 16 candidates per draft position and use capture sizes
-that cover the target width multiplied by the active request count.
+TP8, eight concurrent requests and the 16,384-token context describe this example.
+The command explicitly selects 16 candidates per position to match earlier GLM
+runs. Omitting `candidate_size` selects the shared default of 64. Select capture
+sizes for the target width multiplied by the active request count. The table
+shows examples of the shared budget range from 1 through 128.
 
 | Node budget | Example draft depth (`num_speculative_tokens`) | Target rows for one request | Target rows for eight requests |
 | --- | --- | --- | --- |
@@ -6381,6 +6383,7 @@ that cover the target width multiplied by the active request count.
 | 7 | 7 | 8 | 64 |
 | 15 | 15 | 16 | 128 |
 | 31 | 15 | 32 | 256 |
+| 32 | 15 | 33 | 264 |
 | 63 | 15 | 64 | 512 |
 
 The model configuration and available KV cache determine the context limit.
@@ -6422,25 +6425,15 @@ totals count all proposed nodes.
 
 The client excludes warmup, checks streamed prompt IDs, and verifies
 per-request speculative histograms against the dedicated server's counters.
-Inspect the server logs for the DFlash2 tree proposal, DSA tree verification
-and accepted KV commit. For a synchronous W16 step, the target verifies
+For a synchronous W16 step, the target verifies
 at most one root plus 15 candidates. The tree uses raw model scores without
 offline calibration. Positive temperatures affect only target sampling.
 The draft uses the original Top-K logits and transition scores for every
 request. The verifier follows the target draw through the fixed tree.
 
-For a linear DFlash2 comparison, keep the target, draft, TP, context window,
-graph sizes and request mix unchanged. Replace only `--additional-config`
-with the following option so that the same unrotated BF16 draft head is loaded.
-
-```bash
---additional-config '{"dflash2_draft_lm_head":"/models/glm53/head.safetensors","ascend_compilation_config":{"enable_npugraph_ex":false}}'
-```
-
-Use pipeline parallel size 1 for the standalone draft head. This option
-changes only the draft projection loaded by DFlash2. The linear path uses
-the standard vLLM verification sampler and the original target logits
-gather. Tree proposal and KV commit messages should be absent.
+Omit `tree_spec_config` to use the standard linear DFlash2 loader. Check
+the effective projection before comparing acceptance lengths, since the
+tree configuration can supply an independent BF16 head.
 
 ## 6 Functional Verification {: #6-functional-verification }
 

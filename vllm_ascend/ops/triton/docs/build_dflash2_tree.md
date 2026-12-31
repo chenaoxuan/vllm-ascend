@@ -9,7 +9,7 @@
 
 ## Parameters
 
-`R` counts requests, `B` is the per-request draft budget, `D` is the draft depth and `C` is the number of candidates per level. GLM uses `C=16` and `B` in 3, 7, 15, 31 or 63. A 15-level draft can fill 63 nodes by branching at several levels. The draft depth must fit the budget, and one level can only supply 16 nodes. Synthetic operator tests also exercise 64 candidates per level.
+`R` counts requests, `B` is the per-request draft budget, `D` is the draft depth and `C` is the number of candidates per level. The default is `C=64`. GLM also accepts `C=16`. The draft depth must fit the budget. A single level can supply at most `C` nodes.
 
 | Parameter | Input/Output/Attribute | Description | Data type | Data format |
 | --- | --- | --- | --- | --- |
@@ -34,7 +34,7 @@ The Ascend implementation packs codebook rows for a BF16 matrix product and rank
 
 ## Test Cases
 
-Compare selected tokens and parents against a CPU codebook gather, dot product, log-softmax and heap search. Cover synthetic budgets 7 and 33 and the five GLM budgets with batch sizes from 1 to 8.
+Compare selected tokens and parents against a CPU codebook gather, dot product, log-softmax and heap search. Cover synthetic budgets 7 and 33 and both candidate counts at different batch sizes.
 
 ```bash
 pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_build_dflash2_tree.py

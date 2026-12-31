@@ -150,7 +150,6 @@ def get_tree_spec_config(vllm_config: VllmConfig | None = None) -> TreeSpecConfi
 
 
 def is_glm_dsa_target(vllm_config: VllmConfig | None) -> bool:
-    """Identify the target by architecture, independent of draft projection options."""
     target = getattr(vllm_config, "model_config", None)
     return "GlmMoeDsaForCausalLM" in (getattr(target, "architectures", None) or ())
 
@@ -171,7 +170,6 @@ def max_decode_width(vllm_config: VllmConfig) -> int:
 
 
 def ancestor_mask(parents: torch.Tensor, nodes: torch.Tensor) -> torch.Tensor:
-    """Return visibility including self and root for one tree or a batch of trees."""
     size = parents.shape[-1]
     jump = parents.long().clamp_min(0)
     visible = nodes[:, None] == nodes

@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Tree verification views for the standard SFA and lightning indexer backends."""
 
 from dataclasses import dataclass, replace
 from typing import Any
@@ -30,8 +29,6 @@ from vllm_ascend.ops.triton.spec_decode.tree.dsa_tree import (
 
 @dataclass
 class TreeTopKSelector:
-    """Read only branch-visible keys, then publish indices for the ordinary MLA cache."""
-
     plan: TreeIndexPlan
     first_page: int
     view: AscendSFAIndexerMetadata
@@ -48,8 +45,6 @@ class TreeTopKSelector:
 
 
 class SFATreeMetadataBuilder:
-    """Own reusable buffers for one target model across verification steps."""
-
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         self.device = device
         self._tree_width = max_decode_width(vllm_config)
@@ -61,7 +56,6 @@ class SFATreeMetadataBuilder:
         self._uniform_rows: dict[tuple[int, int], torch.Tensor] = {}
 
     def reset(self) -> None:
-        """Drop cache-dependent storage on rebind. Uniform rows depend only on batch shape."""
         self.plans.clear()
         self.qli_buffers.clear()
         self.mla_tables.clear()
@@ -118,8 +112,6 @@ class SFATreeMetadataBuilder:
 
 @dataclass
 class SFATreeStep:
-    """Prepare each group's QLI descriptor once, then apply its logical lengths to SFA."""
-
     builder: SFATreeMetadataBuilder
     rows: torch.Tensor
     visibility: torch.Tensor

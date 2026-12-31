@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""GLM DSA target state for DFlash2 tree verification on Model Runner V2."""
 
 from dataclasses import dataclass
 from typing import Any
@@ -19,8 +18,6 @@ from vllm_ascend.worker.v2.spec_decode.tree_utils.commit import AscendKeyValueCo
 
 
 class GlmTreeState:
-    """Share the target's accepted path and physical slots with DFlash2."""
-
     def __init__(self) -> None:
         self.path: torch.Tensor | None = None
         self.slot_mappings: torch.Tensor | None = None
@@ -94,8 +91,6 @@ class GlmTreeState:
 
 @dataclass
 class _TreeAttnMetadata(ModelSpecificAttnMetadata):
-    """Pass the step's QLI callback through the common capture and replay path."""
-
     base: ModelSpecificAttnMetadata | None
     step: SFATreeStep
 
@@ -108,8 +103,6 @@ class _TreeAttnMetadata(ModelSpecificAttnMetadata):
 
 
 class AscendTreeDSAModelState(AscendModelState):
-    """Bind GLM caches and coordinate tree verification with the standard model state."""
-
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.tree = GlmTreeState()

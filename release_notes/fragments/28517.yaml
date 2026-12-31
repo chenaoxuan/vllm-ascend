@@ -1,8 +1,0 @@
-pr: 28517
-entries:
-  - category: feature
-    text: >-
-      GLM-5.3 DFlash2 on Ascend 950 can use the shared MegaTree decoder
-      with Model Runner V2. Set tree_spec_config in --additional-config
-      to enable it. For a ModelSlim QuaRot target with a folded head,
-      supply the original BF16 projection through draft_lm_head.

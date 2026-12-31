@@ -1,12 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Branch-local indexer views for GLM DSA.
-
-Only the index keys and scales need private pages. QLI sees ordinary causal
-sequences containing exactly the history and the root-to-query path. Convert
-the selected logical offsets back to original node positions before IndexShare
-and SFA. MLA payloads never leave the scheduler-owned pages.
-"""
 
 from collections.abc import Iterable
 from typing import NamedTuple
@@ -23,7 +16,6 @@ IndexerCacheTensors = tuple[torch.Tensor, torch.Tensor]
 
 
 def indexer_scratch_blocks(vllm_config) -> int:
-    """Two private pages per target row cover the prefix tail and its branch."""
     return 2 * max_decode_width(vllm_config) * vllm_config.scheduler_config.max_num_seqs
 
 
@@ -35,11 +27,6 @@ def index_rows(
     *,
     tree_width: int = MAX_WIDTH,
 ) -> torch.Tensor:
-    """One TND sequence per tree query, one unexpanded sequence per prefill.
-
-    Columns are request index, node (-1 for an ordinary sequence), cumulative
-    query end and number of new positions in the original request.
-    """
     if not 2 <= tree_width <= MAX_WIDTH or padded_rows < 0:
         raise ValueError("Invalid GLM tree width or capture row count")
     entries = []
@@ -60,8 +47,6 @@ def index_rows(
 
 
 class TreeIndexPlan(NamedTuple):
-    """All tensors have stable addresses for a fixed target graph size."""
-
     ends: torch.Tensor
     lengths: torch.Tensor
     block_table: torch.Tensor

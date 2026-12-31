@@ -1315,7 +1315,6 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         return self.select_local_topk(q_li, q_li_scale, q_li_shape_ori, weights, kv_cache, indexer_metadata)
 
     def select_local_topk(self, q_li, q_li_scale, q_li_shape_ori, weights, kv_cache, indexer_metadata):
-        """Run the local indexer on the caller's page table and valid lengths."""
         return DeviceOperator.indexer_select_post_process(
             q_li,
             q_li_scale,

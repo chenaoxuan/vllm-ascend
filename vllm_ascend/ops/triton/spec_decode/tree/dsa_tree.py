@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Bitwise index-key staging and QLI-to-SFA slot translation for GLM trees."""
 
 import torch
 from vllm.triton_utils import tl, triton
@@ -98,7 +97,6 @@ def fill_index_plan(
     first_page: int,
     plan: TreeIndexPlan | None = None,
 ) -> TreeIndexPlan:
-    """Produce all QLI inputs and copy addresses in a single dispatch per group."""
     if rows.ndim != 2 or table.ndim != 2 or seq_lens.ndim != 1 or visibility.ndim != 3:
         raise ValueError("Invalid GLM tree plan input dimensions")
     n, columns, width = rows.shape[0], table.shape[1], visibility.shape[1]
@@ -201,7 +199,6 @@ def _stage_keys_kernel(
 
 
 def stage_index_keys_(cache: tuple[torch.Tensor, ...], plan: TreeIndexPlan, first_page: int) -> None:
-    """Populate only the private suffix. Read no sibling and never overwrite the input pages."""
     keys, scales = cache
     rows, width = plan.path.shape
     if keys.shape[0] < first_page + 2 * rows:
@@ -251,7 +248,6 @@ def _restore_topk_kernel(
 
 
 def restore_topk_(indices: torch.Tensor, plan: TreeIndexPlan) -> torch.Tensor:
-    """Return [T,1,2048] packed positions in place, preserving selection order."""
     if indices.shape[-1] != 2048 or indices.dtype != torch.int32 or not indices.is_contiguous():
         raise ValueError("GLM tree expects contiguous int32 Top-2048 indices")
     width = plan.path.shape[1]
